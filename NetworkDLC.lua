@@ -1,5 +1,6 @@
--- NetworkDLC — GUI и TriggerCrit через стандартный Tool.
--- Урон и попадания определяет существующий код оружия вашей игры.
+-- NetworkDLC — GUI, TriggerCrit, TriggerBot и Aim Assist через стандартный Tool.
+-- TriggerBot прыгает и бьёт в фазе падения для крита; бонус крита и урон определяет код оружия игры.
+-- Aim Assist плавно доводит камеру до цели в FOV. Серверные зависимости не нужны.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
 -- RightShift: открыть/скрыть. Escape / крестик / фон: скрыть.
 -- Повторный запуск удаляет предыдущую копию этого интерфейса.
@@ -212,67 +213,56 @@ local keyText = text(keyBadge, "RSHIFT", 0, 0, 71, 27, 10, C.dim, Enum.Font.Code
 keyText.TextXAlignment = Enum.TextXAlignment.Center
 text(sidebar, "Toggle menu", 96, CONFIG.height - 49 - 43, 110, 27, 10, C.muted)
 
--- TriggerCrit: стандартный Tool, цель под прицелом, активация при падении.
--- Проверка падения выбирает момент удара; бонус крита определяет игра.
-local TRIGGER = {Range = 12, Interval = 0.5, ScanInterval = 0.05, FriendlyFire = false}
-local auraEnabled = false
-local elapsed = 0
-local nextAttack = 0
-local activeTool = nil
-local releaseAt = 0
-local windowFocused = true
-local auraCard = make("Frame", {
-    Name = "TriggerCrit", Position = UDim2.fromOffset(0, 70),
-    Size = UDim2.new(1, 0, 0, 158), BackgroundColor3 = C.surface,
-    BorderSizePixel = 0, Visible = false,
+-- ===== боевые модули: TriggerCrit, TriggerBot, Aim Assist =====
+-- Активация оружия идёт через стандартный Tool:Activate(); урон и криты применяет игра.
+
+local MODULE_CARD_HEIGHT = 138
+local MODULE_GAP = 8
+local modules = {}
+local modulesFrame = make("ScrollingFrame", {
+    Name = "Modules", Position = UDim2.fromOffset(0, 70),
+    Size = UDim2.new(1, 0, 1, -100), BackgroundTransparency = 1,
+    BorderSizePixel = 0, CanvasSize = UDim2.fromOffset(0, 0),
+    ScrollingDirection = Enum.ScrollingDirection.Y,
+    ScrollBarThickness = 3, ScrollBarImageColor3 = C.line,
 }, content)
-round(auraCard, 10)
-border(auraCard)
-text(auraCard, "TriggerCrit", 18, 14, 300, 28, 16, C.text, Enum.Font.GothamMedium)
-text(auraCard, "Activates equipped Tool on a crosshair target while falling.", 18, 47, 560, 24, 11, C.dim)
-text(auraCard, "Range: 12 studs · Interval: 0.5 s · Team check", 18, 74, 440, 24, 11, C.dim)
-local auraStatus = text(auraCard, "Disabled", 18, 105, 550, 36, 11, C.muted)
-auraStatus.TextWrapped = true
-local activationCount = 0
-local equippedName = "none"
-local statusHud = make("TextLabel", {
-    Name = "TriggerCritStatus", AnchorPoint = Vector2.new(0.5, 0),
-    Position = UDim2.new(0.5, 0, 0, 70), Size = UDim2.fromOffset(480, 76),
-    BackgroundColor3 = C.surface, BackgroundTransparency = 0.12,
-    BorderSizePixel = 0, TextColor3 = C.text, TextSize = 12,
-    Font = Enum.Font.Gotham, TextWrapped = true, Text = "", Visible = false,
-}, gui)
-round(statusHud, 8)
-local function refreshStatusHud()
-    statusHud.Visible = auraEnabled and not stage.Visible
-    statusHud.Text = string.format("TriggerCrit | Tool: %s | Activations: %d\n%s",
-        equippedName, activationCount, auraStatus.Text)
+
+local function paintToggle(button, enabled)
+    button.Text = enabled and "ON" or "OFF"
+    button.BackgroundColor3 = enabled and C.accent or C.selected
+    button.TextColor3 = enabled and C.background or C.dim
 end
-connect(auraStatus:GetPropertyChangedSignal("Text"), refreshStatusHud)
-connect(stage:GetPropertyChangedSignal("Visible"), refreshStatusHud)
-local auraToggle = make("TextButton", {
-    Name = "Toggle", Position = UDim2.new(1, -100, 0, 16),
-    Size = UDim2.fromOffset(82, 30), Text = "OFF",
-    BackgroundColor3 = C.selected, TextColor3 = C.dim,
-    Font = Enum.Font.GothamMedium, TextSize = 12,
-    BorderSizePixel = 0, AutoButtonColor = false,
-}, auraCard)
-round(auraToggle, 7)
-local function releaseTool()
-    local tool = activeTool
-    activeTool = nil
-    if tool and tool.Parent then pcall(function() tool:Deactivate() end) end
+
+local function createModuleCard(name, description, hint, keywords)
+    local card = make("Frame", {
+        Name = name, Size = UDim2.new(1, -8, 0, MODULE_CARD_HEIGHT),
+        BackgroundColor3 = C.surface, BorderSizePixel = 0, Visible = false,
+    }, modulesFrame)
+    round(card, 10)
+    border(card)
+    text(card, name, 18, 10, 320, 24, 16, C.text, Enum.Font.GothamMedium)
+    local toggle = make("TextButton", {
+        Name = "Toggle", Position = UDim2.new(1, -100, 0, 11),
+        Size = UDim2.fromOffset(82, 28), Text = "OFF",
+        BackgroundColor3 = C.selected, TextColor3 = C.dim,
+        Font = Enum.Font.GothamMedium, TextSize = 12,
+        BorderSizePixel = 0, AutoButtonColor = false,
+    }, card)
+    round(toggle, 7)
+    text(card, description, 18, 36, 500, 18, 12, C.dim)
+    text(card, hint, 18, 56, 560, 18, 11, C.dim)
+    local status = text(card, "Disabled", 18, 76, 500, 50, 11, C.muted)
+    status.TextWrapped = true
+    status.Size = UDim2.new(1, -36, 0, 50)
+    status.TextYAlignment = Enum.TextYAlignment.Top
+    modules[#modules + 1] = {
+        name = name, category = "Combat", card = card,
+        haystack = (name .. " " .. description .. " " .. hint .. " " .. keywords .. " combat"):lower(),
+    }
+    return card, toggle, status
 end
-local function setAuraEnabled(enabled)
-    auraEnabled = enabled
-    if not enabled then releaseTool() end
-    auraToggle.Text = enabled and "ON" or "OFF"
-    auraToggle.BackgroundColor3 = enabled and C.accent or C.selected
-    auraToggle.TextColor3 = enabled and C.background or C.dim
-    auraStatus.Text = enabled and "Close menu, equip a weapon, aim and jump." or "Disabled"
-    ready.Text = enabled and "TriggerCrit enabled" or "TriggerCrit ready"
-    refreshStatusHud()
-end
+
+-- Общие проверки целей.
 local function playerFromHit(instance)
     while instance and instance ~= workspace do
         if instance:IsA("Model") then
@@ -282,29 +272,313 @@ local function playerFromHit(instance)
         instance = instance.Parent
     end
 end
+
+local function isTeammate(target, friendlyFire)
+    return not friendlyFire and not player.Neutral and not target.Neutral
+        and player.Team ~= nil and player.Team == target.Team
+end
+
+local function validTargetCharacter(target)
+    local character = target.Character
+    if not character or not character:IsDescendantOf(workspace) then return end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local root = character:FindFirstChild("HumanoidRootPart")
+    if humanoid and humanoid.Health > 0 and root and root:IsA("BasePart") then
+        return character, humanoid, root
+    end
+end
+
+local function crosshairTarget(localCharacter, maxRange, friendlyFire)
+    local camera = workspace.CurrentCamera
+    if not camera then return nil, "No camera." end
+    local viewport = camera.ViewportSize
+    local ray = camera:ViewportPointToRay(viewport.X / 2, viewport.Y / 2)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {localCharacter}
+    local result = workspace:Raycast(ray.Origin, ray.Direction * 300, params)
+    if not result then return nil, "No player under the crosshair." end
+    local target = playerFromHit(result.Instance)
+    if not target or target == player then return nil, "No player under the crosshair." end
+    if isTeammate(target, friendlyFire) then return nil, "Teammate under crosshair." end
+    local targetCharacter, targetHumanoid, targetRoot = validTargetCharacter(target)
+    if not targetCharacter then return nil, "Target is not available." end
+    if targetCharacter:FindFirstChildOfClass("ForceField") then
+        return nil, "Target has spawn protection."
+    end
+    local localRoot = localCharacter:FindFirstChild("HumanoidRootPart")
+    if not localRoot then return nil, "Waiting for your character..." end
+    if (result.Position - localRoot.Position).Magnitude > maxRange then
+        return nil, "Crosshair target is out of range."
+    end
+    local head = localCharacter:FindFirstChild("Head")
+    local attackOrigin = head and head:IsA("BasePart") and head.Position or localRoot.Position
+    local obstruction = workspace:Raycast(attackOrigin, result.Position - attackOrigin, params)
+    if obstruction and not obstruction.Instance:IsDescendantOf(targetCharacter) then
+        return nil, "Target is blocked by an obstacle."
+    end
+    return { result = result, target = target, character = targetCharacter,
+        humanoid = targetHumanoid, root = targetRoot, position = result.Position }
+end
+
+local windowFocused = true
+local function canRunModule()
+    if not windowFocused or stage.Visible or UIS:GetFocusedTextBox() then
+        return false
+    end
+    return true
+end
+
+-- Карточки и состояние модулей.
+local auraCard, auraToggle, auraStatus = createModuleCard("TriggerCrit",
+    "Activates the equipped Tool on a crosshair target only while falling.",
+    "Range 12 · Interval 0.5 s · Team check",
+    "triggercrit critical crosshair falling")
+
+local botCard, botToggle, botStatus = createModuleCard("TriggerBot",
+    "Auto-attacks the crosshair target; jumps and strikes during fall for crits.",
+    "Range 12 · Interval 0.45 s · Auto-crit: jump → fall → strike",
+    "triggerbot trigger bot auto attack aim crit critical jump fall")
+
+local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
+    "Smoothly pulls the camera toward the nearest enemy inside the FOV cone.",
+    "FOV 18° · Range 300 · Smoothness 12 · Wall check",
+    "aimbot aim assist camera fov smooth target")
+
+local TRIGGER = {Range = 12, Interval = 0.5, ScanInterval = 0.05, FriendlyFire = false}
+local TRIGGER_BOT = {
+    Range = 12, Interval = 0.45, ScanInterval = 0.05, FriendlyFire = false,
+    AutoCrit = true, FallSpeed = 1, JumpRetry = 0.25, JumpTimeout = 1.4,
+}
+local AIM_ASSIST = {
+    FOV = 18, Range = 300, Smoothness = 12, Part = "Head",
+    FriendlyFire = false, WallCheck = true,
+}
+local AIM_RENDER_NAME = "NetworkDLCAimAssist"
+
+local auraEnabled, auraElapsed, auraNextAttack = false, 0, 0
+local auraActiveTool, auraReleaseAt = nil, 0
+local auraActivationCount, auraEquippedName = 0, "none"
+local botEnabled, botElapsed, botNextAttack = false, 0, 0
+local botActiveTool, botReleaseAt = nil, 0
+local botCritState, botCritStarted, botNextJump = "idle", 0, 0
+local botStrikes, botCritStrikes, botEquippedName = 0, 0, "none"
+local aimEnabled = false
+local aimLastStatus = "Disabled"
+
+local statusHud = make("TextLabel", {
+    Name = "ModuleStatus", AnchorPoint = Vector2.new(0.5, 0),
+    Position = UDim2.new(0.5, 0, 0, 70), Size = UDim2.fromOffset(520, 64),
+    BackgroundColor3 = C.surface, BackgroundTransparency = 0.12,
+    BorderSizePixel = 0, TextColor3 = C.text, TextSize = 12,
+    Font = Enum.Font.Gotham, TextWrapped = true, Text = "", Visible = false,
+}, gui)
+round(statusHud, 8)
+
+local function refreshStatusHud()
+    local lines = {}
+    local active = 0
+    if auraEnabled then
+        active = active + 1
+        lines[#lines + 1] = string.format("TriggerCrit | Tool: %s | Activations: %d", auraEquippedName, auraActivationCount)
+        lines[#lines + 1] = auraStatus.Text
+    end
+    if botEnabled then
+        active = active + 1
+        lines[#lines + 1] = string.format("TriggerBot | Tool: %s | Crits: %d / %d", botEquippedName, botCritStrikes, botStrikes)
+        lines[#lines + 1] = botStatus.Text
+    end
+    if aimEnabled then
+        active = active + 1
+        lines[#lines + 1] = "AimAssist | " .. aimStatus.Text
+    end
+    statusHud.Visible = alive and not stage.Visible and active > 0
+    statusHud.Text = table.concat(lines, "\n")
+    statusHud.Size = UDim2.fromOffset(520, 12 + math.max(#lines, 1) * 17)
+    ready.Text = active == 0 and "No modules active" or (active == 1 and "1 module active" or active .. " modules active")
+end
+
+-- TriggerCrit: активация только в фазе падения.
+local function releaseAuraTool()
+    local tool = auraActiveTool
+    auraActiveTool = nil
+    if tool and tool.Parent then pcall(function() tool:Deactivate() end) end
+end
+local function setAuraEnabled(enabled)
+    auraEnabled = enabled
+    if not enabled then releaseAuraTool() end
+    paintToggle(auraToggle, enabled)
+    auraStatus.Text = enabled and "Close menu, equip a weapon, aim and jump." or "Disabled"
+    refreshStatusHud()
+end
+
+-- TriggerBot: автоатака по цели под прицелом, авто-прыжок ради крита.
+local function releaseBotTool()
+    local tool = botActiveTool
+    botActiveTool = nil
+    if tool and tool.Parent then pcall(function() tool:Deactivate() end) end
+end
+local function setBotEnabled(enabled)
+    botEnabled = enabled
+    if not enabled then
+        releaseBotTool()
+        botCritState = "idle"
+    end
+    paintToggle(botToggle, enabled)
+    botStatus.Text = enabled and "Close menu, equip a weapon and aim at a target." or "Disabled"
+    refreshStatusHud()
+end
+local function isFallingPhase(humanoid, rootPart)
+    return humanoid:GetState() == Enum.HumanoidStateType.Freefall
+        and humanoid.FloorMaterial == Enum.Material.Air
+        and rootPart.AssemblyLinearVelocity.Y <= -TRIGGER_BOT.FallSpeed
+end
+local function isAirborne(humanoid)
+    local state = humanoid:GetState()
+    return state == Enum.HumanoidStateType.Jumping
+        or state == Enum.HumanoidStateType.Freefall
+        or state == Enum.HumanoidStateType.FallingDown
+        or humanoid.FloorMaterial == Enum.Material.Air
+end
+local function botStrike(tool, critical, targetName, flatPrefix)
+    local now = os.clock()
+    botNextAttack = now + TRIGGER_BOT.Interval
+    botCritState = "idle"
+    local ok = pcall(function() tool:Activate() end)
+    if ok then
+        botStrikes = botStrikes + 1
+        botActiveTool = tool
+        botReleaseAt = now + 0.08
+        if critical then
+            botCritStrikes = botCritStrikes + 1
+            botStatus.Text = "Critical strike on " .. targetName .. " during fall."
+        else
+            botStatus.Text = (flatPrefix or "Strike on ") .. targetName .. "."
+        end
+    else
+        botStatus.Text = "Tool activation failed; weapon may use a custom combat system."
+    end
+    refreshStatusHud()
+end
+
+-- Aim Assist: плавное наведение камеры на ближайшую цель в конусе FOV.
+local function setAimEnabled(enabled)
+    aimEnabled = enabled
+    paintToggle(aimToggle, enabled)
+    aimLastStatus = enabled and "Searching for a target..." or "Disabled"
+    aimStatus.Text = aimLastStatus
+    refreshStatusHud()
+end
+local function aimTargetPart(character)
+    local preferred = character:FindFirstChild(AIM_ASSIST.Part)
+    if preferred and preferred:IsA("BasePart") then return preferred end
+    for _, partName in ipairs({"Head", "UpperTorso", "Torso", "HumanoidRootPart"}) do
+        local part = character:FindFirstChild(partName)
+        if part and part:IsA("BasePart") then return part end
+    end
+end
+local function findAimTarget(camera, localCharacter)
+    local origin = camera.CFrame.Position
+    local look = camera.CFrame.LookVector
+    local cosLimit = math.cos(math.rad(AIM_ASSIST.FOV))
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local best, bestAngle = nil, math.huge
+    for _, target in ipairs(Players:GetPlayers()) do
+        if target ~= player and not isTeammate(target, AIM_ASSIST.FriendlyFire) then
+            local targetCharacter = validTargetCharacter(target)
+            if targetCharacter and not targetCharacter:FindFirstChildOfClass("ForceField") then
+                local part = aimTargetPart(targetCharacter)
+                if part then
+                    local offset = part.Position - origin
+                    local distance = offset.Magnitude
+                    if distance > 0.05 and distance <= AIM_ASSIST.Range then
+                        local dot = look:Dot(offset / distance)
+                        if dot >= cosLimit then
+                            local visible = true
+                            if AIM_ASSIST.WallCheck then
+                                params.FilterDescendantsInstances = {localCharacter, targetCharacter}
+                                local hit = workspace:Raycast(origin, offset, params)
+                                visible = hit == nil
+                            end
+                            if visible then
+                                local angle = math.acos(math.clamp(dot, -1, 1))
+                                if angle < bestAngle then
+                                    bestAngle = angle
+                                    best = { player = target, part = part, angle = angle, distance = distance }
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+local function onAimRender(dt)
+    if not aimEnabled then return end
+    local status
+    if not canRunModule() then
+        status = "Paused."
+    else
+        status = "No target in FOV."
+        local character = player.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local camera = workspace.CurrentCamera
+        if not humanoid or humanoid.Health <= 0 then
+            status = "Waiting for your character..."
+        elseif camera then
+            local target = findAimTarget(camera, character)
+            if target then
+                local cameraCFrame = camera.CFrame
+                local desired = CFrame.lookAt(cameraCFrame.Position, target.part.Position)
+                local alpha = 1
+                if AIM_ASSIST.Smoothness > 0 then
+                    alpha = 1 - math.exp(-AIM_ASSIST.Smoothness * math.min(dt, 0.05))
+                end
+                camera.CFrame = cameraCFrame:Lerp(desired, math.clamp(alpha, 0, 1))
+                status = string.format("Target: %s · %.1f°", target.player.DisplayName, math.deg(target.angle))
+            end
+        end
+    end
+    if status ~= aimLastStatus then
+        aimLastStatus = status
+        aimStatus.Text = status
+    end
+end
+
+connect(auraStatus:GetPropertyChangedSignal("Text"), refreshStatusHud)
+connect(botStatus:GetPropertyChangedSignal("Text"), refreshStatusHud)
+connect(aimStatus:GetPropertyChangedSignal("Text"), refreshStatusHud)
+connect(stage:GetPropertyChangedSignal("Visible"), refreshStatusHud)
 connect(auraToggle.Activated, function() setAuraEnabled(not auraEnabled) end)
-connect(UIS.WindowFocusReleased, function() windowFocused = false; releaseTool() end)
+connect(botToggle.Activated, function() setBotEnabled(not botEnabled) end)
+connect(aimToggle.Activated, function() setAimEnabled(not aimEnabled) end)
+connect(UIS.WindowFocusReleased, function() windowFocused = false; releaseAuraTool(); releaseBotTool() end)
 connect(UIS.WindowFocused, function() windowFocused = true end)
+
 connect(RunService.Heartbeat, function(dt)
     local now = os.clock()
-    if activeTool and (now >= releaseAt or activeTool.Parent ~= player.Character) then releaseTool() end
+    if auraActiveTool and (now >= auraReleaseAt or auraActiveTool.Parent ~= player.Character) then
+        releaseAuraTool()
+    end
     if not auraEnabled then return end
-    elapsed += dt
-    if elapsed < TRIGGER.ScanInterval then return end
-    elapsed = 0
-    if not windowFocused or stage.Visible or UIS:GetFocusedTextBox() then
-        releaseTool()
-        -- Keep the last diagnostic visible when the menu is reopened.
+    auraElapsed = auraElapsed + dt
+    if auraElapsed < TRIGGER.ScanInterval then return end
+    auraElapsed = 0
+    if not canRunModule() then
+        releaseAuraTool()
         return
     end
     local character = player.Character
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
     local rootPart = character and character:FindFirstChild("HumanoidRootPart")
     if not humanoid or humanoid.Health <= 0 or not rootPart or not rootPart:IsA("BasePart") then
-        releaseTool(); auraStatus.Text = "Waiting for your character..."; return
+        releaseAuraTool(); auraStatus.Text = "Waiting for your character..."; return
     end
     local tool = character:FindFirstChildOfClass("Tool")
-    equippedName = tool and tool.Name or "none"
+    auraEquippedName = tool and tool.Name or "none"
     refreshStatusHud()
     if not tool then auraStatus.Text = "Equip a weapon (standard Roblox Tool)."; return end
     if not tool.Enabled then auraStatus.Text = "Weapon is on cooldown."; return end
@@ -316,63 +590,129 @@ connect(RunService.Heartbeat, function(dt)
         or rootPart.AssemblyLinearVelocity.Y >= -1 then
         auraStatus.Text = "Waiting for falling phase; critical rules depend on the game."; return
     end
-    local camera = workspace.CurrentCamera
-    if not camera then return end
-    local viewport = camera.ViewportSize
-    local ray = camera:ViewportPointToRay(viewport.X / 2, viewport.Y / 2)
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = {character}
-    local result = workspace:Raycast(ray.Origin, ray.Direction * 300, params)
-    local target = result and playerFromHit(result.Instance)
-    if not target or target == player then auraStatus.Text = "No player under the crosshair."; return end
-    if not TRIGGER.FriendlyFire and not player.Neutral and not target.Neutral
-        and player.Team ~= nil and player.Team == target.Team then
-        auraStatus.Text = "Teammate under crosshair."; return
-    end
-    local targetCharacter = target.Character
-    local targetHumanoid = targetCharacter and targetCharacter:FindFirstChildOfClass("Humanoid")
-    if not targetHumanoid or targetHumanoid.Health <= 0 then return end
-    if targetCharacter:FindFirstChildOfClass("ForceField") then
-        auraStatus.Text = "Target has spawn protection."; return
-    end
-    if (result.Position - rootPart.Position).Magnitude > TRIGGER.Range then
-        auraStatus.Text = "Crosshair target is out of range."; return
-    end
-    local head = character:FindFirstChild("Head")
-    local attackOrigin = head and head:IsA("BasePart") and head.Position or rootPart.Position
-    local obstruction = workspace:Raycast(attackOrigin, result.Position - attackOrigin, params)
-    if obstruction and not obstruction.Instance:IsDescendantOf(targetCharacter) then
-        auraStatus.Text = "Target is blocked by an obstacle."; return
-    end
+    local hit, reason = crosshairTarget(character, TRIGGER.Range, TRIGGER.FriendlyFire)
+    if not hit then auraStatus.Text = reason; return end
+    local target = hit.target
     auraStatus.Text = "Crosshair: " .. target.DisplayName .. " · falling"
-    if now < nextAttack or activeTool then return end
-    nextAttack = now + TRIGGER.Interval
+    if now < auraNextAttack or auraActiveTool then return end
+    auraNextAttack = now + TRIGGER.Interval
     local ok = pcall(function() tool:Activate() end)
     if ok then
-        activationCount += 1
-        activeTool = tool
-        releaseAt = now + 0.08
+        auraActivationCount = auraActivationCount + 1
+        auraActiveTool = tool
+        auraReleaseAt = now + 0.08
         auraStatus.Text = "Weapon activated on " .. target.DisplayName .. "; damage depends on weapon."
     else
         auraStatus.Text = "Tool activation failed; weapon may use a custom combat system."
     end
 end)
-footer.Text = "NETWORKDLC  /  TRIGGER CRIT"
-setAuraEnabled(false)
 
+connect(RunService.Heartbeat, function(dt)
+    local now = os.clock()
+    if botActiveTool and (now >= botReleaseAt or botActiveTool.Parent ~= player.Character) then
+        releaseBotTool()
+    end
+    if not botEnabled then return end
+    botElapsed = botElapsed + dt
+    if botElapsed < TRIGGER_BOT.ScanInterval then return end
+    botElapsed = 0
+    if not canRunModule() then
+        releaseBotTool()
+        botCritState = "idle"
+        return
+    end
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+    if not humanoid or humanoid.Health <= 0 or not rootPart or not rootPart:IsA("BasePart") then
+        releaseBotTool(); botCritState = "idle"
+        botStatus.Text = "Waiting for your character..."; return
+    end
+    local tool = character:FindFirstChildOfClass("Tool")
+    local equippedName = tool and tool.Name or "none"
+    if botEquippedName ~= equippedName then
+        botEquippedName = equippedName
+        refreshStatusHud()
+    end
+    if not tool then
+        releaseBotTool(); botCritState = "idle"
+        botStatus.Text = "Equip a weapon (standard Roblox Tool)."; return
+    end
+    if not tool.Enabled then botStatus.Text = "Weapon is on cooldown."; return end
+    if tool.RequiresHandle and not tool:FindFirstChild("Handle") then
+        botStatus.Text = "Weapon requires a Handle."; return
+    end
+    local hit, reason = crosshairTarget(character, TRIGGER_BOT.Range, TRIGGER_BOT.FriendlyFire)
+    if not hit then
+        botCritState = "idle"
+        botStatus.Text = reason
+        return
+    end
+    local target = hit.target
+    if not TRIGGER_BOT.AutoCrit then
+        if now < botNextAttack or botActiveTool then return end
+        botStrike(tool, false, target.DisplayName)
+        return
+    end
+    if botCritState == "idle" then
+        if now < botNextAttack or botActiveTool then return end
+        if isFallingPhase(humanoid, rootPart) then
+            botStrike(tool, true, target.DisplayName)
+            return
+        end
+        botCritState = "waiting"
+        botCritStarted = now
+        botNextJump = now + TRIGGER_BOT.JumpRetry
+        if not isAirborne(humanoid) then humanoid.Jump = true end
+        botStatus.Text = "Jumping for crit on " .. target.DisplayName .. " — waiting for fall."
+        return
+    end
+    if isFallingPhase(humanoid, rootPart) then
+        if botActiveTool then return end
+        botStrike(tool, true, target.DisplayName)
+        return
+    end
+    if now - botCritStarted >= TRIGGER_BOT.JumpTimeout then
+        botCritState = "idle"
+        botStrike(tool, false, target.DisplayName, "No fall detected — flat strike on ")
+        return
+    end
+    if now >= botNextJump then
+        if not isAirborne(humanoid) then humanoid.Jump = true end
+        botNextJump = now + TRIGGER_BOT.JumpRetry
+    end
+end)
+
+pcall(function() RunService:UnbindFromRenderStep(AIM_RENDER_NAME) end)
+RunService:BindToRenderStep(AIM_RENDER_NAME, Enum.RenderPriority.Camera.Value + 1, onAimRender)
+
+footer.Text = "NETWORKDLC  /  COMBAT MODULES"
+setAuraEnabled(false)
+setBotEnabled(false)
+setAimEnabled(false)
 
 local function updateEmptyState()
     local query = search.Text:match("^%s*(.-)%s*$"):lower()
-    local matches = selected == "Combat"
-        and (query == "" or string.find("triggercrit critical crosshair combat", query, 1, true) ~= nil)
-    auraCard.Visible = matches
-    empty.Visible = not matches
-    countLabel.Text = matches and "1 module" or "0 modules"
+    local shown = 0
+    for _, module in ipairs(modules) do
+        local matches = module.category == selected
+            and (query == "" or string.find(module.haystack, query, 1, true) ~= nil)
+        module.card.Visible = matches
+        if matches then
+            module.card.Position = UDim2.fromOffset(0, shown * (MODULE_CARD_HEIGHT + MODULE_GAP))
+            shown = shown + 1
+        end
+    end
+    local height = shown * (MODULE_CARD_HEIGHT + MODULE_GAP) - MODULE_GAP
+    modulesFrame.CanvasSize = UDim2.fromOffset(0, math.max(height, 0))
+    modulesFrame.Visible = shown > 0
+    empty.Visible = shown == 0
+    countLabel.Text = shown == 1 and "1 module" or (shown .. " modules")
     emptyTitle.Text = query == "" and "No modules yet" or "No results"
     emptyHint.Text = query == "" and "Modules will appear here when added."
         or "No matching modules in this category."
 end
+
 local function selectCategory(name)
     selected = name
     pageTitle.Text = name
@@ -491,6 +831,9 @@ connect(stage:GetPropertyChangedSignal("AbsoluteSize"), function() drag = nil; f
 dispose = function()
     if not alive then return end
     setAuraEnabled(false)
+    setBotEnabled(false)
+    setAimEnabled(false)
+    pcall(function() RunService:UnbindFromRenderStep(AIM_RENDER_NAME) end)
     alive = false
     drag = nil
     for _, connection in ipairs(connections) do connection:Disconnect() end
@@ -501,4 +844,4 @@ connect(disposeEvent.Event, dispose)
 connect(gui.Destroying, dispose)
 selectCategory(selected)
 fit(true)
-print("[NetworkDLC] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit находится в Combat.")
+print("[NetworkDLC] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
