@@ -7,7 +7,7 @@ Standalone Roblox client interface inspired by the provided reference: dark pane
 In a client environment that provides `game:HttpGet` and `loadstring`:
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/narikov321/roblox-executor/main/VinusClickGui.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/networkdlccom/vinus-click-gui/main/VinusClickGui.lua"))()
 ```
 
 In Roblox Studio, use the contents of `VinusClickGui.lua` as a LocalScript in `StarterPlayerScripts`. The loader above depends on APIs that are not available in a standard client LocalScript.
