@@ -1,4 +1,4 @@
-# Vinus Click GUI
+# NetworkDLC
 
 Standalone Roblox client interface inspired by the provided reference: dark panels, pink accent, sidebar categories, and an empty content area. No modules are included.
 
@@ -7,10 +7,10 @@ Standalone Roblox client interface inspired by the provided reference: dark pane
 In a client environment that provides `game:HttpGet` and `loadstring`:
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/networkdlccom/vinus-click-gui/main/VinusClickGui.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/networkdlccom/vinus-click-gui/main/NetworkDLC.lua"))()
 ```
 
-In Roblox Studio, use the contents of `VinusClickGui.lua` as a LocalScript in `StarterPlayerScripts`. The loader above depends on APIs that are not available in a standard client LocalScript.
+In Roblox Studio, use the contents of `NetworkDLC.lua` as a LocalScript in `StarterPlayerScripts`. The loader above depends on APIs that are not available in a standard client LocalScript. The legacy `VinusClickGui.lua` URL remains available with the same interface.
 
 ## Controls
 

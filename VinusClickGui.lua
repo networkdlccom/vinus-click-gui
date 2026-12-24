@@ -1,4 +1,4 @@
--- Vinus Click GUI — отдельный интерфейс без модулей и внешних зависимостей.
+-- NetworkDLC — отдельный интерфейс без модулей и внешних зависимостей.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
 -- RightShift: открыть/скрыть. Escape / крестик / фон: скрыть.
 -- Повторный запуск удаляет предыдущую копию этого интерфейса.
@@ -7,17 +7,17 @@ local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local player = Players.LocalPlayer
 if not player then
-    warn("[Vinus GUI] Нужен клиентский контекст с LocalPlayer")
+    warn("[NetworkDLC] Нужен клиентский контекст с LocalPlayer")
     return
 end
 local parent = player:WaitForChild("PlayerGui", 10)
 if not parent then
-    warn("[Vinus GUI] PlayerGui не появился за 10 секунд")
+    warn("[NetworkDLC] PlayerGui не появился за 10 секунд")
     return
 end
 
 local CONFIG = {
-    title = "Vinus", subtitle = "Click GUI", width = 900, height = 620,
+    title = "NetworkDLC", subtitle = "Click GUI", width = 900, height = 620,
     toggleKey = Enum.KeyCode.RightShift,
     startOpen = true,
 }
@@ -110,8 +110,8 @@ local header = make("Frame", {
     Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1,
 }, root)
 text(header, "✦", 17, 0, 22, 48, 21, C.accent)
-text(header, CONFIG.title, 44, 0, 100, 48, 14, C.text, Enum.Font.GothamMedium)
-text(header, CONFIG.subtitle, 126, 0, 140, 48, 11, C.muted)
+text(header, CONFIG.title, 44, 0, 145, 48, 14, C.text, Enum.Font.GothamMedium)
+text(header, CONFIG.subtitle, 198, 0, 140, 48, 11, C.muted)
 local dragArea = make("TextButton", {
     Name = "DragArea", Size = UDim2.new(1, -56, 1, 0),
     BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
@@ -181,7 +181,7 @@ emptyTitle.Position = UDim2.new(0.5, 0, 0.5, 7)
 local emptyHint = text(empty, "Modules will appear here when added.", 0, 0, 550, 24, 12, C.dim)
 emptyHint.AnchorPoint = Vector2.new(0.5, 0.5)
 emptyHint.Position = UDim2.new(0.5, 0, 0.5, 35)
-local footer = text(content, "VINUS  /  INTERFACE PREVIEW", 0, 0, 320, 20, 10, C.muted)
+local footer = text(content, "NETWORKDLC  /  INTERFACE PREVIEW", 0, 0, 320, 20, 10, C.muted)
 footer.Position = UDim2.new(0, 0, 1, -20)
 local ready = text(content, "No modules loaded", 0, 0, 180, 20, 10, C.muted)
 ready.Position = UDim2.new(1, -180, 1, -20)
@@ -343,4 +343,4 @@ connect(disposeEvent.Event, dispose)
 connect(gui.Destroying, dispose)
 selectCategory(selected)
 fit(true)
-print("[Vinus GUI] Интерфейс загружен. RightShift — открыть/скрыть. Модули отсутствуют.")
+print("[NetworkDLC] Интерфейс загружен. RightShift — открыть/скрыть. Модули отсутствуют.")
