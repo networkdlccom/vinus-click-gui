@@ -265,6 +265,9 @@ local function createModuleCard(name, description, hint, keywords)
 end
 
 -- Общие проверки целей.
+local TARGET_TOLERANCE = 2.4
+local TARGET_SCAN_LENGTH = 300
+
 local function playerFromHit(instance)
     while instance and instance ~= workspace do
         if instance:IsA("Model") then
@@ -290,37 +293,121 @@ local function validTargetCharacter(target)
     end
 end
 
+local function describeHit(instance)
+    local partName = tostring(instance.Name)
+    local node = instance
+    while node and node ~= workspace do
+        if node:IsA("Model") then
+            if node.Name ~= partName then
+                return string.format("%s (%s)", node.Name, partName)
+            end
+            break
+        end
+        node = node.Parent
+    end
+    return partName
+end
+
+local function rayParams(excluded)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = excluded
+    return params
+end
+
+local function collectBodyParts(node, out, depth)
+    if depth > 3 then return end
+    for _, child in ipairs(node:GetChildren()) do
+        if child:IsA("BasePart") then out[#out + 1] = child end
+        collectBodyParts(child, out, depth + 1)
+    end
+end
+
 local function crosshairTarget(localCharacter, maxRange, friendlyFire)
     local camera = workspace.CurrentCamera
     if not camera then return nil, "No camera." end
     local viewport = camera.ViewportSize
     local ray = camera:ViewportPointToRay(viewport.X / 2, viewport.Y / 2)
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = {localCharacter}
-    local result = workspace:Raycast(ray.Origin, ray.Direction * 300, params)
-    if not result then return nil, "No player under the crosshair." end
-    local target = playerFromHit(result.Instance)
-    if not target or target == player then return nil, "No player under the crosshair." end
-    if isTeammate(target, friendlyFire) then return nil, "Teammate under crosshair." end
-    local targetCharacter, targetHumanoid, targetRoot = validTargetCharacter(target)
-    if not targetCharacter then return nil, "Target is not available." end
-    if targetCharacter:FindFirstChildOfClass("ForceField") then
-        return nil, "Target has spawn protection."
-    end
+    local origin, look = ray.Origin, ray.Direction
     local localRoot = localCharacter:FindFirstChild("HumanoidRootPart")
-    if not localRoot then return nil, "Waiting for your character..." end
-    if (result.Position - localRoot.Position).Magnitude > maxRange then
-        return nil, "Crosshair target is out of range."
+    if not localRoot or not localRoot:IsA("BasePart") then
+        return nil, "Waiting for your character..."
     end
     local head = localCharacter:FindFirstChild("Head")
     local attackOrigin = head and head:IsA("BasePart") and head.Position or localRoot.Position
-    local obstruction = workspace:Raycast(attackOrigin, result.Position - attackOrigin, params)
-    if obstruction and not obstruction.Instance:IsDescendantOf(targetCharacter) then
-        return nil, "Target is blocked by an obstacle."
+
+    -- Вьюмодель первого лица часто лежит под CurrentCamera: исключаем её из лучей.
+    local result = workspace:Raycast(origin, look * TARGET_SCAN_LENGTH, rayParams({localCharacter, camera}))
+    local target = result and playerFromHit(result.Instance) or nil
+    if target == player then
+        return nil, "Crosshair is on your own character."
     end
-    return { result = result, target = target, character = targetCharacter,
-        humanoid = targetHumanoid, root = targetRoot, position = result.Position }
+    if target then
+        if isTeammate(target, friendlyFire) then
+            local team = target.Team and tostring(target.Team.Name or target.Team) or "?"
+            return nil, "Teammate under crosshair. Team: " .. team
+        end
+        local targetCharacter, targetHumanoid, targetRoot = validTargetCharacter(target)
+        if not targetCharacter then return nil, "Target is not available." end
+        if targetCharacter:FindFirstChildOfClass("ForceField") then
+            return nil, "Target has spawn protection."
+        end
+        if (result.Position - localRoot.Position).Magnitude > maxRange then
+            return nil, "Crosshair target is out of range."
+        end
+        local obstruction = workspace:Raycast(attackOrigin, result.Position - attackOrigin,
+            rayParams({localCharacter, targetCharacter, camera}))
+        if obstruction then
+            return nil, "Target is blocked by an obstacle: " .. describeHit(obstruction.Instance) .. "."
+        end
+        return { result = result, target = target, character = targetCharacter,
+            humanoid = targetHumanoid, root = targetRoot, position = result.Position, mode = "ray" }
+    end
+
+    -- Резервный поиск: луч центра не попал в Player (кастомные хитбоксы, вьюмодель,
+    -- NPC/декор перед игроком). Ищем живого врага в узком цилиндре вокруг прицела.
+    local best, bestPerp, blockedDesc = nil, math.huge, nil
+    for _, candidate in ipairs(Players:GetPlayers()) do
+        if candidate ~= player and not isTeammate(candidate, friendlyFire) then
+            local character, humanoid, root = validTargetCharacter(candidate)
+            if character and not character:FindFirstChildOfClass("ForceField") then
+                local parts = {}
+                collectBodyParts(character, parts, 0)
+                for _, part in ipairs(parts) do
+                    local offset = part.Position - origin
+                    local along = offset:Dot(look)
+                    if along > 0.5 and along <= maxRange then
+                        local perp = (offset - look * along).Magnitude
+                        if perp <= TARGET_TOLERANCE and perp < bestPerp then
+                            local obstruction = workspace:Raycast(origin, offset,
+                                rayParams({localCharacter, character, camera}))
+                            if obstruction then
+                                blockedDesc = blockedDesc or describeHit(obstruction.Instance)
+                            else
+                                bestPerp = perp
+                                best = { target = candidate, character = character,
+                                    humanoid = humanoid, root = root, position = part.Position,
+                                    mode = "scan" }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if best then
+        best.result = { Position = best.position, Instance = best.root,
+            Distance = (best.position - origin).Magnitude }
+        return best
+    end
+    if blockedDesc then
+        return nil, "Target is blocked by an obstacle: " .. blockedDesc .. "."
+    end
+    if result then
+        return nil, "No player under the crosshair. Hit: " .. describeHit(result.Instance)
+            .. " (not a player character; NPC, decor or barrier)."
+    end
+    return nil, "No player under the crosshair."
 end
 
 local windowFocused = true
@@ -425,12 +512,12 @@ end
 -- Карточки и состояние модулей.
 local auraCard, auraToggle, auraStatus = createModuleCard("TriggerCrit",
     "Activates the equipped Tool on a crosshair target only while falling; uses LMB click for custom weapons.",
-    "Range 12 · Interval 0.5 s · Team check · Tool or LMB click",
+    "Range 24 · Interval 0.5 s · Team check · Tool or LMB click",
     "triggercrit critical crosshair falling custom weapon lmb click killstreak")
 
 local botCard, botToggle, botStatus = createModuleCard("TriggerBot",
     "Auto-attacks the crosshair target; jumps and strikes during fall for crits. Works with Tools and custom LMB weapons.",
-    "Range 12 · Interval 0.45 s · Auto-crit: jump → fall → strike · Tool or LMB click",
+    "Range 24 · Interval 0.45 s · Auto-crit: jump → fall → strike · Tool or LMB click",
     "triggerbot trigger bot auto attack aim crit critical jump fall custom weapon hotbar lmb click killstreak")
 
 local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
@@ -438,9 +525,9 @@ local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
     "FOV 18° · Range 300 · Smoothness 12 · Wall check",
     "aimbot aim assist camera fov smooth target")
 
-local TRIGGER = {Range = 12, Interval = 0.5, ScanInterval = 0.05, FriendlyFire = false}
+local TRIGGER = {Range = 24, Interval = 0.5, ScanInterval = 0.05, FriendlyFire = false}
 local TRIGGER_BOT = {
-    Range = 12, Interval = 0.45, ScanInterval = 0.05, FriendlyFire = false,
+    Range = 24, Interval = 0.45, ScanInterval = 0.05, FriendlyFire = false,
     AutoCrit = true, FallSpeed = 1, JumpRetry = 0.25, JumpTimeout = 1.4,
 }
 local AIM_ASSIST = {
@@ -608,7 +695,7 @@ local function findAimTarget(camera, localCharacter)
                         if dot >= cosLimit then
                             local visible = true
                             if AIM_ASSIST.WallCheck then
-                                params.FilterDescendantsInstances = {localCharacter, targetCharacter}
+                                params.FilterDescendantsInstances = {localCharacter, targetCharacter, camera}
                                 local hit = workspace:Raycast(origin, offset, params)
                                 visible = hit == nil
                             end
