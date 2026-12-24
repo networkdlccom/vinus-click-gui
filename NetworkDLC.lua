@@ -1,4 +1,4 @@
--- NetworkDLC — GUI, TriggerCrit, TriggerBot и Aim Assist через стандартный Tool.
+-- NetworkDLC — GUI, TriggerCrit, TriggerBot и Aim Assist: Tool или LMB-клик для кастомных оружий.
 -- TriggerBot прыгает и бьёт в фазе падения для крита; бонус крита и урон определяет код оружия игры.
 -- Aim Assist плавно доводит камеру до цели в FOV. Серверные зависимости не нужны.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
@@ -214,7 +214,9 @@ keyText.TextXAlignment = Enum.TextXAlignment.Center
 text(sidebar, "Toggle menu", 96, CONFIG.height - 49 - 43, 110, 27, 10, C.muted)
 
 -- ===== боевые модули: TriggerCrit, TriggerBot, Aim Assist =====
--- Активация оружия идёт через стандартный Tool:Activate(); урон и криты применяет игра.
+-- Активация идёт через стандартный Tool:Activate(), а для кастомных оружий
+-- (Killstreak FFA и подобных) — через имитацию левого клика мышью.
+-- Урон, криты и попадания применяет игра.
 
 local MODULE_CARD_HEIGHT = 138
 local MODULE_GAP = 8
@@ -329,16 +331,107 @@ local function canRunModule()
     return true
 end
 
+-- Кастомные боевые системы (например, Killstreak FFA) не держат оружие как Roblox Tool.
+-- Для них атака выполняется имитацией левого клика мыши: mouse1press/mouse1click
+-- от исполнителя, новый UserInputService:CreateVirtualInput() или VirtualInputManager.
+local clickInput
+local clickInputChecked = false
+local function clickPosition()
+    local camera = workspace.CurrentCamera
+    local viewport = camera and camera.ViewportSize
+    if viewport and viewport.X and viewport.Y then
+        return Vector2.new(viewport.X / 2, viewport.Y / 2)
+    end
+    return Vector2.new(0, 0)
+end
+local function getClickInput()
+    if clickInputChecked then return clickInput end
+    clickInputChecked = true
+    local pressOk, mousePress = pcall(function() return mouse1press end)
+    local releaseOk, mouseRelease = pcall(function() return mouse1release end)
+    local clickOk, mouseClick = pcall(function() return mouse1click end)
+    if pressOk and releaseOk and type(mousePress) == "function" and type(mouseRelease) == "function" then
+        clickInput = { name = "mouse1press/mouse1release", hold = true,
+            press = mousePress, release = mouseRelease }
+        return clickInput
+    end
+    if clickOk and type(mouseClick) == "function" then
+        clickInput = { name = "mouse1click", hold = false,
+            press = mouseClick, release = function() end }
+        return clickInput
+    end
+    local virtualOk, virtual = pcall(function()
+        if type(UIS.CreateVirtualInput) ~= "function" then return nil end
+        return UIS:CreateVirtualInput()
+    end)
+    if virtualOk and virtual then
+        clickInput = { name = "UserInputService:CreateVirtualInput()", hold = true,
+            press = function()
+                local position = clickPosition()
+                pcall(function() virtual:SendMousePosition(position) end)
+                virtual:SendMouseButton(position, Enum.UserInputType.MouseButton1, true, 0)
+            end,
+            release = function()
+                virtual:SendMouseButton(clickPosition(), Enum.UserInputType.MouseButton1, false, 0)
+            end }
+        return clickInput
+    end
+    local vimOk, virtualManager = pcall(function() return game:GetService("VirtualInputManager") end)
+    if vimOk and virtualManager then
+        local function sendMouseButton(isDown)
+            local position = clickPosition()
+            local x, y = math.floor(position.X), math.floor(position.Y)
+            local ok = pcall(function()
+                virtualManager:SendMouseButtonEvent(x, y, 0, isDown, game, 1)
+            end)
+            if not ok then
+                pcall(function()
+                    virtualManager:SendMouseButtonEvent(x, y, Enum.UserInputType.MouseButton1, isDown, game, 1)
+                end)
+            end
+        end
+        clickInput = { name = "VirtualInputManager", hold = true,
+            press = function() sendMouseButton(true) end,
+            release = function() sendMouseButton(false) end }
+        return clickInput
+    end
+    return nil
+end
+local function pressClickAttack()
+    local input = getClickInput()
+    if not input then
+        return nil, "No Tool and no mouse input API. Use an executor with mouse1click or VirtualInput."
+    end
+    local ok = pcall(input.press)
+    if not ok then
+        return nil, "Mouse input failed (" .. input.name .. ")."
+    end
+    return input
+end
+local function releaseClickAttack(input, reason)
+    if input and input.hold then pcall(input.release) end
+end
+local function findEquippedTool(character)
+    local tool = character:FindFirstChildOfClass("Tool")
+    if tool then return tool end
+    if character.FindFirstChildWhichIsA then
+        return character:FindFirstChildWhichIsA("Tool", true)
+    end
+end
+local function customWeaponLabel(input)
+    return input and ("Custom (" .. input.name .. ")") or "Custom (no mouse API)"
+end
+
 -- Карточки и состояние модулей.
 local auraCard, auraToggle, auraStatus = createModuleCard("TriggerCrit",
-    "Activates the equipped Tool on a crosshair target only while falling.",
-    "Range 12 · Interval 0.5 s · Team check",
-    "triggercrit critical crosshair falling")
+    "Activates the equipped Tool on a crosshair target only while falling; uses LMB click for custom weapons.",
+    "Range 12 · Interval 0.5 s · Team check · Tool or LMB click",
+    "triggercrit critical crosshair falling custom weapon lmb click killstreak")
 
 local botCard, botToggle, botStatus = createModuleCard("TriggerBot",
-    "Auto-attacks the crosshair target; jumps and strikes during fall for crits.",
-    "Range 12 · Interval 0.45 s · Auto-crit: jump → fall → strike",
-    "triggerbot trigger bot auto attack aim crit critical jump fall")
+    "Auto-attacks the crosshair target; jumps and strikes during fall for crits. Works with Tools and custom LMB weapons.",
+    "Range 12 · Interval 0.45 s · Auto-crit: jump → fall → strike · Tool or LMB click",
+    "triggerbot trigger bot auto attack aim crit critical jump fall custom weapon hotbar lmb click killstreak")
 
 local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
     "Smoothly pulls the camera toward the nearest enemy inside the FOV cone.",
@@ -357,10 +450,10 @@ local AIM_ASSIST = {
 local AIM_RENDER_NAME = "NetworkDLCAimAssist"
 
 local auraEnabled, auraElapsed, auraNextAttack = false, 0, 0
-local auraActiveTool, auraReleaseAt = nil, 0
+local auraActiveTool, auraHeldClick, auraReleaseAt = nil, nil, 0
 local auraActivationCount, auraEquippedName = 0, "none"
 local botEnabled, botElapsed, botNextAttack = false, 0, 0
-local botActiveTool, botReleaseAt = nil, 0
+local botActiveTool, botHeldClick, botReleaseAt = nil, nil, 0
 local botCritState, botCritStarted, botNextJump = "idle", 0, 0
 local botStrikes, botCritStrikes, botEquippedName = 0, 0, "none"
 local aimEnabled = false
@@ -380,12 +473,12 @@ local function refreshStatusHud()
     local active = 0
     if auraEnabled then
         active = active + 1
-        lines[#lines + 1] = string.format("TriggerCrit | Tool: %s | Activations: %d", auraEquippedName, auraActivationCount)
+        lines[#lines + 1] = string.format("TriggerCrit | Weapon: %s | Attacks: %d", auraEquippedName, auraActivationCount)
         lines[#lines + 1] = auraStatus.Text
     end
     if botEnabled then
         active = active + 1
-        lines[#lines + 1] = string.format("TriggerBot | Tool: %s | Crits: %d / %d", botEquippedName, botCritStrikes, botStrikes)
+        lines[#lines + 1] = string.format("TriggerBot | Weapon: %s | Crits: %d / %d", botEquippedName, botCritStrikes, botStrikes)
         lines[#lines + 1] = botStatus.Text
     end
     if aimEnabled then
@@ -398,34 +491,36 @@ local function refreshStatusHud()
     ready.Text = active == 0 and "No modules active" or (active == 1 and "1 module active" or active .. " modules active")
 end
 
--- TriggerCrit: активация только в фазе падения.
-local function releaseAuraTool()
-    local tool = auraActiveTool
-    auraActiveTool = nil
+-- TriggerCrit: активация Tool или LMB-клик только в фазе падения.
+local function releaseAuraAttack()
+    local tool, click = auraActiveTool, auraHeldClick
+    auraActiveTool, auraHeldClick = nil, nil
     if tool and tool.Parent then pcall(function() tool:Deactivate() end) end
+    releaseClickAttack(click)
 end
 local function setAuraEnabled(enabled)
     auraEnabled = enabled
-    if not enabled then releaseAuraTool() end
+    if not enabled then releaseAuraAttack() end
     paintToggle(auraToggle, enabled)
-    auraStatus.Text = enabled and "Close menu, equip a weapon, aim and jump." or "Disabled"
+    auraStatus.Text = enabled and "Close menu, hold a weapon, aim and jump. Tool or custom LMB." or "Disabled"
     refreshStatusHud()
 end
 
 -- TriggerBot: автоатака по цели под прицелом, авто-прыжок ради крита.
-local function releaseBotTool()
-    local tool = botActiveTool
-    botActiveTool = nil
+local function releaseBotAttack()
+    local tool, click = botActiveTool, botHeldClick
+    botActiveTool, botHeldClick = nil, nil
     if tool and tool.Parent then pcall(function() tool:Deactivate() end) end
+    releaseClickAttack(click)
 end
 local function setBotEnabled(enabled)
     botEnabled = enabled
     if not enabled then
-        releaseBotTool()
+        releaseBotAttack()
         botCritState = "idle"
     end
     paintToggle(botToggle, enabled)
-    botStatus.Text = enabled and "Close menu, equip a weapon and aim at a target." or "Disabled"
+    botStatus.Text = enabled and "Close menu, hold a weapon and aim at a target. Tool or custom LMB." or "Disabled"
     refreshStatusHud()
 end
 local function isFallingPhase(humanoid, rootPart)
@@ -444,19 +539,35 @@ local function botStrike(tool, critical, targetName, flatPrefix)
     local now = os.clock()
     botNextAttack = now + TRIGGER_BOT.Interval
     botCritState = "idle"
-    local ok = pcall(function() tool:Activate() end)
-    if ok then
-        botStrikes = botStrikes + 1
-        botActiveTool = tool
-        botReleaseAt = now + 0.08
-        if critical then
-            botCritStrikes = botCritStrikes + 1
-            botStatus.Text = "Critical strike on " .. targetName .. " during fall."
+    local click
+    if tool then
+        local ok = pcall(function() tool:Activate() end)
+        if ok then
+            botActiveTool = tool
+            botReleaseAt = now + 0.08
         else
-            botStatus.Text = (flatPrefix or "Strike on ") .. targetName .. "."
+            tool = nil
         end
+    end
+    if not tool then
+        local clickError
+        click, clickError = pressClickAttack()
+        if not click then
+            botStatus.Text = clickError
+            refreshStatusHud()
+            return
+        end
+        if click.hold then
+            botHeldClick = click
+            botReleaseAt = now + 0.08
+        end
+    end
+    botStrikes = botStrikes + 1
+    if critical then
+        botCritStrikes = botCritStrikes + 1
+        botStatus.Text = "Critical strike on " .. targetName .. " during fall."
     else
-        botStatus.Text = "Tool activation failed; weapon may use a custom combat system."
+        botStatus.Text = (flatPrefix or "Strike on ") .. targetName .. "."
     end
     refreshStatusHud()
 end
@@ -555,35 +666,45 @@ connect(stage:GetPropertyChangedSignal("Visible"), refreshStatusHud)
 connect(auraToggle.Activated, function() setAuraEnabled(not auraEnabled) end)
 connect(botToggle.Activated, function() setBotEnabled(not botEnabled) end)
 connect(aimToggle.Activated, function() setAimEnabled(not aimEnabled) end)
-connect(UIS.WindowFocusReleased, function() windowFocused = false; releaseAuraTool(); releaseBotTool() end)
+connect(UIS.WindowFocusReleased, function() windowFocused = false; releaseAuraAttack(); releaseBotAttack() end)
 connect(UIS.WindowFocused, function() windowFocused = true end)
 
 connect(RunService.Heartbeat, function(dt)
     local now = os.clock()
-    if auraActiveTool and (now >= auraReleaseAt or auraActiveTool.Parent ~= player.Character) then
-        releaseAuraTool()
+    if (auraActiveTool or auraHeldClick) and now >= auraReleaseAt then
+        releaseAuraAttack()
+    end
+    if auraActiveTool and auraActiveTool.Parent ~= player.Character then
+        releaseAuraAttack()
     end
     if not auraEnabled then return end
     auraElapsed = auraElapsed + dt
     if auraElapsed < TRIGGER.ScanInterval then return end
     auraElapsed = 0
     if not canRunModule() then
-        releaseAuraTool()
+        releaseAuraAttack()
         return
     end
     local character = player.Character
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
     local rootPart = character and character:FindFirstChild("HumanoidRootPart")
     if not humanoid or humanoid.Health <= 0 or not rootPart or not rootPart:IsA("BasePart") then
-        releaseAuraTool(); auraStatus.Text = "Waiting for your character..."; return
+        releaseAuraAttack(); auraStatus.Text = "Waiting for your character..."; return
     end
-    local tool = character:FindFirstChildOfClass("Tool")
-    auraEquippedName = tool and tool.Name or "none"
-    refreshStatusHud()
-    if not tool then auraStatus.Text = "Equip a weapon (standard Roblox Tool)."; return end
-    if not tool.Enabled then auraStatus.Text = "Weapon is on cooldown."; return end
-    if tool.RequiresHandle and not tool:FindFirstChild("Handle") then
-        auraStatus.Text = "Weapon requires a Handle."; return
+    local tool = findEquippedTool(character)
+    local clickInputReady = getClickInput()
+    local equippedName = tool and tool.Name or customWeaponLabel(clickInputReady)
+    if auraEquippedName ~= equippedName then
+        auraEquippedName = equippedName
+        refreshStatusHud()
+    end
+    if tool then
+        if not tool.Enabled then auraStatus.Text = "Weapon is on cooldown."; return end
+        if tool.RequiresHandle and not tool:FindFirstChild("Handle") then
+            auraStatus.Text = "Weapon requires a Handle."; return
+        end
+    elseif not clickInputReady then
+        auraStatus.Text = "No Tool and no mouse input API. Use an executor with mouse1click or VirtualInput."; return
     end
     if humanoid:GetState() ~= Enum.HumanoidStateType.Freefall
         or humanoid.FloorMaterial ~= Enum.Material.Air
@@ -594,30 +715,46 @@ connect(RunService.Heartbeat, function(dt)
     if not hit then auraStatus.Text = reason; return end
     local target = hit.target
     auraStatus.Text = "Crosshair: " .. target.DisplayName .. " · falling"
-    if now < auraNextAttack or auraActiveTool then return end
+    if now < auraNextAttack or auraActiveTool or auraHeldClick then return end
     auraNextAttack = now + TRIGGER.Interval
-    local ok = pcall(function() tool:Activate() end)
-    if ok then
-        auraActivationCount = auraActivationCount + 1
-        auraActiveTool = tool
-        auraReleaseAt = now + 0.08
-        auraStatus.Text = "Weapon activated on " .. target.DisplayName .. "; damage depends on weapon."
-    else
-        auraStatus.Text = "Tool activation failed; weapon may use a custom combat system."
+    if tool then
+        local ok = pcall(function() tool:Activate() end)
+        if ok then
+            auraActivationCount = auraActivationCount + 1
+            auraActiveTool = tool
+            auraReleaseAt = now + 0.08
+            auraStatus.Text = "Weapon activated on " .. target.DisplayName .. "; damage depends on weapon."
+        end
+    end
+    if not auraActiveTool then
+        local click, clickError = pressClickAttack()
+        if click then
+            auraActivationCount = auraActivationCount + 1
+            if click.hold then
+                auraHeldClick = click
+                auraReleaseAt = now + 0.08
+            end
+            auraStatus.Text = "LMB attack on " .. target.DisplayName .. " during fall; damage depends on game."
+        else
+            auraStatus.Text = clickError
+        end
     end
 end)
 
 connect(RunService.Heartbeat, function(dt)
     local now = os.clock()
-    if botActiveTool and (now >= botReleaseAt or botActiveTool.Parent ~= player.Character) then
-        releaseBotTool()
+    if (botActiveTool or botHeldClick) and now >= botReleaseAt then
+        releaseBotAttack()
+    end
+    if botActiveTool and botActiveTool.Parent ~= player.Character then
+        releaseBotAttack()
     end
     if not botEnabled then return end
     botElapsed = botElapsed + dt
     if botElapsed < TRIGGER_BOT.ScanInterval then return end
     botElapsed = 0
     if not canRunModule() then
-        releaseBotTool()
+        releaseBotAttack()
         botCritState = "idle"
         return
     end
@@ -625,22 +762,24 @@ connect(RunService.Heartbeat, function(dt)
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
     local rootPart = character and character:FindFirstChild("HumanoidRootPart")
     if not humanoid or humanoid.Health <= 0 or not rootPart or not rootPart:IsA("BasePart") then
-        releaseBotTool(); botCritState = "idle"
+        releaseBotAttack(); botCritState = "idle"
         botStatus.Text = "Waiting for your character..."; return
     end
-    local tool = character:FindFirstChildOfClass("Tool")
-    local equippedName = tool and tool.Name or "none"
+    local tool = findEquippedTool(character)
+    local clickInputReady = getClickInput()
+    local equippedName = tool and tool.Name or customWeaponLabel(clickInputReady)
     if botEquippedName ~= equippedName then
         botEquippedName = equippedName
         refreshStatusHud()
     end
-    if not tool then
-        releaseBotTool(); botCritState = "idle"
-        botStatus.Text = "Equip a weapon (standard Roblox Tool)."; return
-    end
-    if not tool.Enabled then botStatus.Text = "Weapon is on cooldown."; return end
-    if tool.RequiresHandle and not tool:FindFirstChild("Handle") then
-        botStatus.Text = "Weapon requires a Handle."; return
+    if tool then
+        if not tool.Enabled then botStatus.Text = "Weapon is on cooldown."; return end
+        if tool.RequiresHandle and not tool:FindFirstChild("Handle") then
+            botStatus.Text = "Weapon requires a Handle."; return
+        end
+    elseif not clickInputReady then
+        releaseBotAttack(); botCritState = "idle"
+        botStatus.Text = "No Tool and no mouse input API. Use an executor with mouse1click or VirtualInput."; return
     end
     local hit, reason = crosshairTarget(character, TRIGGER_BOT.Range, TRIGGER_BOT.FriendlyFire)
     if not hit then
@@ -649,13 +788,14 @@ connect(RunService.Heartbeat, function(dt)
         return
     end
     local target = hit.target
+    local busy = botActiveTool ~= nil or botHeldClick ~= nil
     if not TRIGGER_BOT.AutoCrit then
-        if now < botNextAttack or botActiveTool then return end
+        if now < botNextAttack or busy then return end
         botStrike(tool, false, target.DisplayName)
         return
     end
     if botCritState == "idle" then
-        if now < botNextAttack or botActiveTool then return end
+        if now < botNextAttack or busy then return end
         if isFallingPhase(humanoid, rootPart) then
             botStrike(tool, true, target.DisplayName)
             return
@@ -668,7 +808,7 @@ connect(RunService.Heartbeat, function(dt)
         return
     end
     if isFallingPhase(humanoid, rootPart) then
-        if botActiveTool then return end
+        if busy then return end
         botStrike(tool, true, target.DisplayName)
         return
     end
