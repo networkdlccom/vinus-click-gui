@@ -1,10 +1,12 @@
--- NetworkDLC — отдельный интерфейс без модулей и внешних зависимостей.
+-- NetworkDLC — GUI и автоматическая активация стандартного Tool.
+-- Урон и попадания определяет существующий код оружия вашей игры.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
 -- RightShift: открыть/скрыть. Escape / крестик / фон: скрыть.
 -- Повторный запуск удаляет предыдущую копию этого интерфейса.
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
 local player = Players.LocalPlayer
 if not player then
     warn("[NetworkDLC] Нужен клиентский контекст с LocalPlayer")
@@ -37,7 +39,7 @@ local C = COLORS
 local connections = {}
 local alive = true
 local drag
-local selected = "Render"
+local selected = "Combat"
 local navigation = {}
 local dispose
 
@@ -210,11 +212,116 @@ local keyText = text(keyBadge, "RSHIFT", 0, 0, 71, 27, 10, C.dim, Enum.Font.Code
 keyText.TextXAlignment = Enum.TextXAlignment.Center
 text(sidebar, "Toggle menu", 96, CONFIG.height - 49 - 43, 110, 27, 10, C.muted)
 
+-- Только обычный Tool:Activate(); цели и урон в оружие не передаются.
+local AURA = {Range = 12, Interval = 0.5, ScanInterval = 0.1, FriendlyFire = false}
+local auraEnabled = false
+local nextAttack = 0
+local scanElapsed = 0
+local activeTool = nil
+local releaseAt = 0
+local auraCard = make("Frame", {
+    Name = "KillAura", Position = UDim2.fromOffset(0, 70),
+    Size = UDim2.new(1, 0, 0, 158), BackgroundColor3 = C.surface,
+    BorderSizePixel = 0, Visible = false,
+}, content)
+round(auraCard, 10)
+border(auraCard)
+text(auraCard, "KillAura", 18, 14, 300, 28, 16, C.text, Enum.Font.GothamMedium)
+text(auraCard, "Activates equipped Tool near an enemy.", 18, 47, 440, 24, 12, C.dim)
+text(auraCard, "Range: 12 studs · Interval: 0.5 s · Team check", 18, 74, 440, 24, 11, C.dim)
+local auraStatus = text(auraCard, "Disabled", 18, 105, 440, 36, 11, C.muted)
+auraStatus.TextWrapped = true
+local auraToggle = make("TextButton", {
+    Name = "Toggle", Position = UDim2.new(1, -100, 0, 16),
+    Size = UDim2.fromOffset(82, 30), Text = "OFF",
+    BackgroundColor3 = C.selected, TextColor3 = C.dim,
+    Font = Enum.Font.GothamMedium, TextSize = 12,
+    BorderSizePixel = 0, AutoButtonColor = false,
+}, auraCard)
+round(auraToggle, 7)
+local function releaseTool()
+    local tool = activeTool
+    activeTool = nil
+    if tool and tool.Parent then pcall(function() tool:Deactivate() end) end
+end
+local function setAuraEnabled(enabled)
+    auraEnabled = enabled
+    if not enabled then releaseTool() end
+    auraToggle.Text = enabled and "ON" or "OFF"
+    auraToggle.BackgroundColor3 = enabled and C.accent or C.selected
+    auraToggle.TextColor3 = enabled and C.background or C.dim
+    auraStatus.Text = enabled and "Equip a weapon to begin." or "Disabled"
+    ready.Text = enabled and "Auto-attack enabled" or "Auto-attack ready"
+end
+connect(auraToggle.Activated, function() setAuraEnabled(not auraEnabled) end)
+local function livingCharacter(target)
+    local character = target.Character
+    if not character or not character:IsDescendantOf(workspace) then return end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local rootPart = character:FindFirstChild("HumanoidRootPart")
+    if humanoid and humanoid.Health > 0 and rootPart and rootPart:IsA("BasePart") then
+        return character, rootPart
+    end
+end
+connect(RunService.Heartbeat, function(dt)
+    local now = os.clock()
+    if activeTool and (now >= releaseAt or activeTool.Parent ~= player.Character) then
+        releaseTool()
+    end
+    if not auraEnabled then return end
+    scanElapsed += dt
+    if scanElapsed < AURA.ScanInterval then return end
+    scanElapsed = 0
+    local character, rootPart = livingCharacter(player)
+    if not character then auraStatus.Text = "Waiting for your character..."; return end
+    local tool = character:FindFirstChildOfClass("Tool")
+    if not tool then auraStatus.Text = "Equip a standard Roblox Tool."; return end
+    if not tool.Enabled then auraStatus.Text = "Weapon is on cooldown."; return end
+    if tool.RequiresHandle and not tool:FindFirstChild("Handle") then
+        auraStatus.Text = "Weapon requires a Handle."; return
+    end
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = {character}
+    local nearest, nearestDistance = nil, AURA.Range
+    for _, target in ipairs(Players:GetPlayers()) do
+        if target == player then continue end
+        if not AURA.FriendlyFire and not player.Neutral and not target.Neutral
+            and player.Team ~= nil and player.Team == target.Team then continue end
+        local targetCharacter, targetRoot = livingCharacter(target)
+        if not targetCharacter or targetCharacter:FindFirstChildOfClass("ForceField") then continue end
+        local offset = targetRoot.Position - rootPart.Position
+        local distance = offset.Magnitude
+        if distance > nearestDistance then continue end
+        local hit = workspace:Raycast(rootPart.Position, offset, rayParams)
+        if hit and not hit.Instance:IsDescendantOf(targetCharacter) then continue end
+        nearest, nearestDistance = target, distance
+    end
+    if not nearest then auraStatus.Text = "No visible enemies in range."; return end
+    auraStatus.Text = string.format("Nearby: %s · %.1f studs", nearest.DisplayName, nearestDistance)
+    if now < nextAttack or activeTool then return end
+    nextAttack = now + AURA.Interval
+    local ok = pcall(function() tool:Activate() end)
+    if ok then
+        activeTool = tool
+        releaseAt = now + 0.1
+    else
+        auraStatus.Text = "Tool activation failed. Check weapon implementation."
+    end
+end)
+footer.Text = "NETWORKDLC  /  TOOL AUTO-ATTACK"
+setAuraEnabled(false)
+
 local function updateEmptyState()
-    local query = search.Text:match("^%s*(.-)%s*$")
+    local query = search.Text:match("^%s*(.-)%s*$"):lower()
+    local matches = selected == "Combat"
+        and (query == "" or string.find("killaura auto attack combat", query, 1, true) ~= nil)
+    auraCard.Visible = matches
+    empty.Visible = not matches
+    countLabel.Text = matches and "1 module" or "0 modules"
     emptyTitle.Text = query == "" and "No modules yet" or "No results"
     emptyHint.Text = query == "" and "Modules will appear here when added."
-        or "There are no modules to search yet."
+        or "No matching modules in this category."
 end
 local function selectCategory(name)
     selected = name
@@ -333,6 +440,7 @@ connect(stage:GetPropertyChangedSignal("AbsoluteSize"), function() drag = nil; f
 
 dispose = function()
     if not alive then return end
+    setAuraEnabled(false)
     alive = false
     drag = nil
     for _, connection in ipairs(connections) do connection:Disconnect() end
@@ -343,4 +451,4 @@ connect(disposeEvent.Event, dispose)
 connect(gui.Destroying, dispose)
 selectCategory(selected)
 fit(true)
-print("[NetworkDLC] Интерфейс загружен. RightShift — открыть/скрыть. Модули отсутствуют.")
+print("[NetworkDLC] Интерфейс загружен. RightShift — открыть/скрыть. KillAura находится в Combat.")
