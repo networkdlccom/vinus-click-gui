@@ -1,4 +1,4 @@
--- NetworkDLC — GUI и автоматическая активация стандартного Tool.
+-- NetworkDLC — GUI и TriggerCrit через стандартный Tool.
 -- Урон и попадания определяет существующий код оружия вашей игры.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
 -- RightShift: открыть/скрыть. Escape / крестик / фон: скрыть.
@@ -212,24 +212,26 @@ local keyText = text(keyBadge, "RSHIFT", 0, 0, 71, 27, 10, C.dim, Enum.Font.Code
 keyText.TextXAlignment = Enum.TextXAlignment.Center
 text(sidebar, "Toggle menu", 96, CONFIG.height - 49 - 43, 110, 27, 10, C.muted)
 
--- Только обычный Tool:Activate(); цели и урон в оружие не передаются.
-local AURA = {Range = 12, Interval = 0.5, ScanInterval = 0.1, FriendlyFire = false}
+-- TriggerCrit: стандартный Tool, цель под прицелом, активация при падении.
+-- Проверка падения выбирает момент удара; бонус крита определяет игра.
+local TRIGGER = {Range = 12, Interval = 0.5, ScanInterval = 0.05, FriendlyFire = false}
 local auraEnabled = false
+local elapsed = 0
 local nextAttack = 0
-local scanElapsed = 0
 local activeTool = nil
 local releaseAt = 0
+local windowFocused = true
 local auraCard = make("Frame", {
-    Name = "KillAura", Position = UDim2.fromOffset(0, 70),
+    Name = "TriggerCrit", Position = UDim2.fromOffset(0, 70),
     Size = UDim2.new(1, 0, 0, 158), BackgroundColor3 = C.surface,
     BorderSizePixel = 0, Visible = false,
 }, content)
 round(auraCard, 10)
 border(auraCard)
-text(auraCard, "KillAura", 18, 14, 300, 28, 16, C.text, Enum.Font.GothamMedium)
-text(auraCard, "Activates equipped Tool near an enemy.", 18, 47, 440, 24, 12, C.dim)
+text(auraCard, "TriggerCrit", 18, 14, 300, 28, 16, C.text, Enum.Font.GothamMedium)
+text(auraCard, "Activates equipped Tool on a crosshair target while falling.", 18, 47, 560, 24, 11, C.dim)
 text(auraCard, "Range: 12 studs · Interval: 0.5 s · Team check", 18, 74, 440, 24, 11, C.dim)
-local auraStatus = text(auraCard, "Disabled", 18, 105, 440, 36, 11, C.muted)
+local auraStatus = text(auraCard, "Disabled", 18, 105, 550, 36, 11, C.muted)
 auraStatus.TextWrapped = true
 local auraToggle = make("TextButton", {
     Name = "Toggle", Position = UDim2.new(1, -100, 0, 16),
@@ -250,72 +252,98 @@ local function setAuraEnabled(enabled)
     auraToggle.Text = enabled and "ON" or "OFF"
     auraToggle.BackgroundColor3 = enabled and C.accent or C.selected
     auraToggle.TextColor3 = enabled and C.background or C.dim
-    auraStatus.Text = enabled and "Equip a weapon to begin." or "Disabled"
-    ready.Text = enabled and "Auto-attack enabled" or "Auto-attack ready"
+    auraStatus.Text = enabled and "Close menu, equip a weapon, aim and jump." or "Disabled"
+    ready.Text = enabled and "TriggerCrit enabled" or "TriggerCrit ready"
+end
+local function playerFromHit(instance)
+    while instance and instance ~= workspace do
+        if instance:IsA("Model") then
+            local target = Players:GetPlayerFromCharacter(instance)
+            if target then return target end
+        end
+        instance = instance.Parent
+    end
 end
 connect(auraToggle.Activated, function() setAuraEnabled(not auraEnabled) end)
-local function livingCharacter(target)
-    local character = target.Character
-    if not character or not character:IsDescendantOf(workspace) then return end
-    local humanoid = character:FindFirstChildOfClass("Humanoid")
-    local rootPart = character:FindFirstChild("HumanoidRootPart")
-    if humanoid and humanoid.Health > 0 and rootPart and rootPart:IsA("BasePart") then
-        return character, rootPart
-    end
-end
+connect(UIS.WindowFocusReleased, function() windowFocused = false; releaseTool() end)
+connect(UIS.WindowFocused, function() windowFocused = true end)
 connect(RunService.Heartbeat, function(dt)
     local now = os.clock()
-    if activeTool and (now >= releaseAt or activeTool.Parent ~= player.Character) then
-        releaseTool()
-    end
+    if activeTool and (now >= releaseAt or activeTool.Parent ~= player.Character) then releaseTool() end
     if not auraEnabled then return end
-    scanElapsed += dt
-    if scanElapsed < AURA.ScanInterval then return end
-    scanElapsed = 0
-    local character, rootPart = livingCharacter(player)
-    if not character then auraStatus.Text = "Waiting for your character..."; return end
+    elapsed += dt
+    if elapsed < TRIGGER.ScanInterval then return end
+    elapsed = 0
+    if not windowFocused or stage.Visible or UIS:GetFocusedTextBox() then
+        releaseTool()
+        auraStatus.Text = "Paused: close menu with RightShift and focus the game."; return
+    end
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+    if not humanoid or humanoid.Health <= 0 or not rootPart or not rootPart:IsA("BasePart") then
+        releaseTool(); auraStatus.Text = "Waiting for your character..."; return
+    end
     local tool = character:FindFirstChildOfClass("Tool")
-    if not tool then auraStatus.Text = "Equip a standard Roblox Tool."; return end
+    if not tool then auraStatus.Text = "Equip a weapon (standard Roblox Tool)."; return end
     if not tool.Enabled then auraStatus.Text = "Weapon is on cooldown."; return end
     if tool.RequiresHandle and not tool:FindFirstChild("Handle") then
         auraStatus.Text = "Weapon requires a Handle."; return
     end
-    local rayParams = RaycastParams.new()
-    rayParams.FilterType = Enum.RaycastFilterType.Exclude
-    rayParams.FilterDescendantsInstances = {character}
-    local nearest, nearestDistance = nil, AURA.Range
-    for _, target in ipairs(Players:GetPlayers()) do
-        if target == player then continue end
-        if not AURA.FriendlyFire and not player.Neutral and not target.Neutral
-            and player.Team ~= nil and player.Team == target.Team then continue end
-        local targetCharacter, targetRoot = livingCharacter(target)
-        if not targetCharacter or targetCharacter:FindFirstChildOfClass("ForceField") then continue end
-        local offset = targetRoot.Position - rootPart.Position
-        local distance = offset.Magnitude
-        if distance > nearestDistance then continue end
-        local hit = workspace:Raycast(rootPart.Position, offset, rayParams)
-        if hit and not hit.Instance:IsDescendantOf(targetCharacter) then continue end
-        nearest, nearestDistance = target, distance
+    if humanoid:GetState() ~= Enum.HumanoidStateType.Freefall
+        or humanoid.FloorMaterial ~= Enum.Material.Air
+        or rootPart.AssemblyLinearVelocity.Y >= -1 then
+        auraStatus.Text = "Waiting for falling phase; critical rules depend on the game."; return
     end
-    if not nearest then auraStatus.Text = "No visible enemies in range."; return end
-    auraStatus.Text = string.format("Nearby: %s · %.1f studs", nearest.DisplayName, nearestDistance)
+    local camera = workspace.CurrentCamera
+    if not camera then return end
+    local viewport = camera.ViewportSize
+    local ray = camera:ViewportPointToRay(viewport.X / 2, viewport.Y / 2)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {character}
+    local result = workspace:Raycast(ray.Origin, ray.Direction * 300, params)
+    local target = result and playerFromHit(result.Instance)
+    if not target or target == player then auraStatus.Text = "No player under the crosshair."; return end
+    if not TRIGGER.FriendlyFire and not player.Neutral and not target.Neutral
+        and player.Team ~= nil and player.Team == target.Team then
+        auraStatus.Text = "Teammate under crosshair."; return
+    end
+    local targetCharacter = target.Character
+    local targetHumanoid = targetCharacter and targetCharacter:FindFirstChildOfClass("Humanoid")
+    if not targetHumanoid or targetHumanoid.Health <= 0 then return end
+    if targetCharacter:FindFirstChildOfClass("ForceField") then
+        auraStatus.Text = "Target has spawn protection."; return
+    end
+    if (result.Position - rootPart.Position).Magnitude > TRIGGER.Range then
+        auraStatus.Text = "Crosshair target is out of range."; return
+    end
+    local head = character:FindFirstChild("Head")
+    local attackOrigin = head and head:IsA("BasePart") and head.Position or rootPart.Position
+    local obstruction = workspace:Raycast(attackOrigin, result.Position - attackOrigin, params)
+    if obstruction and not obstruction.Instance:IsDescendantOf(targetCharacter) then
+        auraStatus.Text = "Target is blocked by an obstacle."; return
+    end
+    auraStatus.Text = "Crosshair: " .. target.DisplayName .. " · falling"
     if now < nextAttack or activeTool then return end
-    nextAttack = now + AURA.Interval
+    nextAttack = now + TRIGGER.Interval
     local ok = pcall(function() tool:Activate() end)
     if ok then
         activeTool = tool
-        releaseAt = now + 0.1
+        releaseAt = now + 0.08
+        auraStatus.Text = "Weapon activated on " .. target.DisplayName .. "; damage depends on weapon."
     else
-        auraStatus.Text = "Tool activation failed. Check weapon implementation."
+        auraStatus.Text = "Tool activation failed; weapon may use a custom combat system."
     end
 end)
-footer.Text = "NETWORKDLC  /  TOOL AUTO-ATTACK"
+footer.Text = "NETWORKDLC  /  TRIGGER CRIT"
 setAuraEnabled(false)
+
 
 local function updateEmptyState()
     local query = search.Text:match("^%s*(.-)%s*$"):lower()
     local matches = selected == "Combat"
-        and (query == "" or string.find("killaura auto attack combat", query, 1, true) ~= nil)
+        and (query == "" or string.find("triggercrit critical crosshair combat", query, 1, true) ~= nil)
     auraCard.Visible = matches
     empty.Visible = not matches
     countLabel.Text = matches and "1 module" or "0 modules"
@@ -451,4 +479,4 @@ connect(disposeEvent.Event, dispose)
 connect(gui.Destroying, dispose)
 selectCategory(selected)
 fit(true)
-print("[NetworkDLC] Интерфейс загружен. RightShift — открыть/скрыть. KillAura находится в Combat.")
+print("[NetworkDLC] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit находится в Combat.")
