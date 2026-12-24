@@ -233,6 +233,23 @@ text(auraCard, "Activates equipped Tool on a crosshair target while falling.", 1
 text(auraCard, "Range: 12 studs · Interval: 0.5 s · Team check", 18, 74, 440, 24, 11, C.dim)
 local auraStatus = text(auraCard, "Disabled", 18, 105, 550, 36, 11, C.muted)
 auraStatus.TextWrapped = true
+local activationCount = 0
+local equippedName = "none"
+local statusHud = make("TextLabel", {
+    Name = "TriggerCritStatus", AnchorPoint = Vector2.new(0.5, 0),
+    Position = UDim2.new(0.5, 0, 0, 70), Size = UDim2.fromOffset(480, 76),
+    BackgroundColor3 = C.surface, BackgroundTransparency = 0.12,
+    BorderSizePixel = 0, TextColor3 = C.text, TextSize = 12,
+    Font = Enum.Font.Gotham, TextWrapped = true, Text = "", Visible = false,
+}, gui)
+round(statusHud, 8)
+local function refreshStatusHud()
+    statusHud.Visible = auraEnabled and not stage.Visible
+    statusHud.Text = string.format("TriggerCrit | Tool: %s | Activations: %d\n%s",
+        equippedName, activationCount, auraStatus.Text)
+end
+connect(auraStatus:GetPropertyChangedSignal("Text"), refreshStatusHud)
+connect(stage:GetPropertyChangedSignal("Visible"), refreshStatusHud)
 local auraToggle = make("TextButton", {
     Name = "Toggle", Position = UDim2.new(1, -100, 0, 16),
     Size = UDim2.fromOffset(82, 30), Text = "OFF",
@@ -254,6 +271,7 @@ local function setAuraEnabled(enabled)
     auraToggle.TextColor3 = enabled and C.background or C.dim
     auraStatus.Text = enabled and "Close menu, equip a weapon, aim and jump." or "Disabled"
     ready.Text = enabled and "TriggerCrit enabled" or "TriggerCrit ready"
+    refreshStatusHud()
 end
 local function playerFromHit(instance)
     while instance and instance ~= workspace do
@@ -276,7 +294,8 @@ connect(RunService.Heartbeat, function(dt)
     elapsed = 0
     if not windowFocused or stage.Visible or UIS:GetFocusedTextBox() then
         releaseTool()
-        auraStatus.Text = "Paused: close menu with RightShift and focus the game."; return
+        -- Keep the last diagnostic visible when the menu is reopened.
+        return
     end
     local character = player.Character
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -285,6 +304,8 @@ connect(RunService.Heartbeat, function(dt)
         releaseTool(); auraStatus.Text = "Waiting for your character..."; return
     end
     local tool = character:FindFirstChildOfClass("Tool")
+    equippedName = tool and tool.Name or "none"
+    refreshStatusHud()
     if not tool then auraStatus.Text = "Equip a weapon (standard Roblox Tool)."; return end
     if not tool.Enabled then auraStatus.Text = "Weapon is on cooldown."; return end
     if tool.RequiresHandle and not tool:FindFirstChild("Handle") then
@@ -329,6 +350,7 @@ connect(RunService.Heartbeat, function(dt)
     nextAttack = now + TRIGGER.Interval
     local ok = pcall(function() tool:Activate() end)
     if ok then
+        activationCount += 1
         activeTool = tool
         releaseAt = now + 0.08
         auraStatus.Text = "Weapon activated on " .. target.DisplayName .. "; damage depends on weapon."
