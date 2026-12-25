@@ -2,8 +2,9 @@
 -- Прыжок ручной; бонус крита и подтверждение урона определяет код оружия игры.
 -- Aim Assist: удержание выбранного персонажа, ползунки Smooth и FOV.
 -- F6: крит, F7: триггер, F8: аим. Кнопка Bind на карточке меняет клавишу.
--- W to target: W ведёт к залоченной цели через Humanoid:Move, у цели останавливает.
--- A/D — стрейф относительно цели; S и отпускание W возвращают ручное управление.
+-- Target movement: WASD относительно цели; горизонтальная скорость локальной корневой детали.
+-- Вертикальная скорость сохраняется. Наведение не приостанавливается при движении.
+-- Дальность выбора = Reach + 2 studs; счётчик означает импульсы, а не подтверждённые попадания.
 -- TriggerBot и TriggerCrit: один импульс только в падении + 35 мс; на земле не атакуют.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
 -- RightShift: открыть/скрыть. Escape / крестик / фон: скрыть.
@@ -24,7 +25,7 @@ if not parent then
 end
 
 local CONFIG = {
-    title = "NetworkDLC", subtitle = "Target Move v7", width = 900, height = 620,
+    title = "NetworkDLC", subtitle = "Close Combat v8", width = 900, height = 620,
     toggleKey = Enum.KeyCode.RightShift,
     startOpen = true,
 }
@@ -274,7 +275,7 @@ local VISUAL_CACHE_INTERVAL = 0.3
 local visualCache, visualCacheAt = {}, nil
 
 local function collectBodyParts(node, out, depth)
-    if depth > 3 then return end
+    if depth > 3 or node:IsA("Accessory") or node:IsA("Tool") then return end
     for _, child in ipairs(node:GetChildren()) do
         if child:IsA("BasePart") then out[#out + 1] = child end
         collectBodyParts(child, out, depth + 1)
@@ -463,6 +464,14 @@ local function rayParams(excluded)
     return params
 end
 
+local function isBodyHit(part, character)
+    local node = part
+    while node and node ~= character do
+        if node:IsA("Accessory") or node:IsA("Tool") then return false end
+        node = node.Parent
+    end
+    return node == character
+end
 local function bodyRayDistance(part, origin, direction)
     local cf = part.CFrame
     local localOrigin = cf and cf:PointToObjectSpace(origin) or origin - part.Position
@@ -511,6 +520,9 @@ local function crosshairTarget(localCharacter, maxRange, friendlyFire)
         end
         local targetCharacter, targetHumanoid, targetRoot = validTargetModel(targetModel)
         if not targetCharacter then return nil, "Target is not available." end
+        if not isBodyHit(result.Instance, targetCharacter) then
+            return nil, "Crosshair is on equipment/accessory, not the body."
+        end
         if hasForceField(targetCharacter, target) then
             return nil, "Target has spawn protection."
         end
@@ -691,8 +703,8 @@ local botCard, botToggle, botStatus = createModuleCard("TriggerBot",
     "triggerbot trigger bot auto attack aim crit critical jump fall custom weapon hotbar lmb click killstreak")
 
 local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
-    "Lock and smooth camera. With W-to-target enabled, W approaches the locked character.",
-    "Hold W: approach lock · Close: stop · A/D: strafe · S: manual movement",
+    "Close-range lock. WASD controls world movement relative to the selected character.",
+    "W: approach · A/D: strafe · S: back · Acquire range = Reach + 2",
     "aimbot aim assist camera fov smooth target")
 
 local TRIGGER = {Range = 8, Interval = 0.5, ScanInterval = 0.02, FriendlyFire = false}
@@ -702,9 +714,10 @@ local TRIGGER_BOT = {
 }
 local AIM_ASSIST = {
     FOV = 65, Range = 300, Smoothness = 40, Part = "UpperTorso",
+    ApproachMargin = 2,
     LostSightGrace = 0.2,
     MaxTurnSpeed = 360, ManualPause = 0.2, MouseThreshold = 1.5,
-    PauseWhileMoving = true, MovementResumeDelay = 0.15,
+    PauseWhileMoving = false, MovementResumeDelay = 0.15,
     TargetMove = true, StopDistance = 2.5,
     FriendlyFire = false, WallCheck = true,
 }
@@ -720,9 +733,10 @@ local botStrikes, botCritStrikes, botEquippedName = 0, 0, "none"
 local aimLockCharacter, aimLockPlayer, aimBlockedSince
 local aimLastDirection, aimOutputCharacter
 local aimVisibleTarget
-local drivenHumanoid
+local drivenHumanoid, drivenRoot
 local releaseTargetMovement
-local targetMoveStatus = "Target move: hold W with Aim Assist enabled."
+local targetMoveStatus = "Target move: WASD relative to locked target."
+local lastAttackText = "Last pulse: none (pulses are not confirmed hits)."
 local aimResumeAt = 0
 local aimManualUntil = 0
 local aimMoveKeys = {}
@@ -762,7 +776,10 @@ local function refreshStatusHud()
         lines[#lines + 1] = "AimAssist | " .. aimStatus.Text
         if AIM_ASSIST.TargetMove then lines[#lines + 1] = targetMoveStatus end
     end
-    if active > 0 then lines[#lines + 1] = motionText end
+    if active > 0 then
+        lines[#lines + 1] = motionText
+        lines[#lines + 1] = lastAttackText
+    end
     statusHud.Visible = alive and not stage.Visible and active > 0
     statusHud.Text = table.concat(lines, "\n")
     statusHud.Size = UDim2.fromOffset(520, 12 + math.max(#lines, 1) * 17)
@@ -927,7 +944,7 @@ end
 local function aimTargetPart(character)
     local preferred = character:FindFirstChild(AIM_ASSIST.Part)
     if preferred and preferred:IsA("BasePart") then return preferred end
-    for _, partName in ipairs({"Head", "UpperTorso", "Torso", "HumanoidRootPart"}) do
+    for _, partName in ipairs({"UpperTorso", "Torso", "HumanoidRootPart", "Head"}) do
         local part = character:FindFirstChild(partName)
         if part and part:IsA("BasePart") then return part end
     end
@@ -944,7 +961,8 @@ local function findAimTarget(camera, localCharacter)
         if not part then return nil end
         local offset = part.Position - origin
         local distance = offset.Magnitude
-        if distance <= 0.05 or distance > AIM_ASSIST.Range then return nil end
+        local combatRange = math.min(AIM_ASSIST.Range, TRIGGER_BOT.Range + AIM_ASSIST.ApproachMargin)
+        if distance <= 0.05 or distance > combatRange then return nil end
         local dot = look:Dot(offset / distance)
         if requireFov and dot < cosLimit then return nil end
         if AIM_ASSIST.WallCheck then
@@ -994,7 +1012,9 @@ local function targetKeyDown(code)
     return ok and held == true
 end
 local function targetMoveRequested()
-    if not AIM_ASSIST.TargetMove or not targetKeyDown(Enum.KeyCode.W) or targetKeyDown(Enum.KeyCode.S) then return false end
+    if not AIM_ASSIST.TargetMove then return false end
+    if not (targetKeyDown(Enum.KeyCode.W) or targetKeyDown(Enum.KeyCode.A)
+        or targetKeyDown(Enum.KeyCode.S) or targetKeyDown(Enum.KeyCode.D)) then return false end
     local character = player.Character
     local root = character and character:FindFirstChild("HumanoidRootPart")
     return root ~= nil and not root.Anchored
@@ -1020,19 +1040,12 @@ local function onAimRender(dt)
         status = "Paused."
         aimLastDirection, aimOutputCharacter = nil, nil
     else
-        status = "No visible enemy in FOV."
+        status = string.format("No nearby enemy: acquire range %.1f studs", TRIGGER_BOT.Range + AIM_ASSIST.ApproachMargin)
         local character = player.Character
         local humanoid = character and character:FindFirstChildOfClass("Humanoid")
         local camera = workspace.CurrentCamera
         if not humanoid or humanoid.Health <= 0 then
             status = "Waiting for your character..."
-        elseif AIM_ASSIST.PauseWhileMoving and not targetMoveRequested() and aimMovementActive(humanoid) then
-            aimResumeAt = os.clock() + AIM_ASSIST.MovementResumeDelay
-            aimLastDirection, aimOutputCharacter = nil, nil
-            status = "Movement: camera steering paused; target lock retained."
-        elseif not targetMoveRequested() and os.clock() < aimResumeAt then
-            aimLastDirection, aimOutputCharacter = nil, nil
-            status = "Movement stopped; smoothly resuming lock..."
         elseif camera then
             local target = findAimTarget(camera, character)
             if target then
@@ -1066,8 +1079,14 @@ local function onAimRender(dt)
 end
 
 releaseTargetMovement = function()
-    local humanoid = drivenHumanoid
-    drivenHumanoid = nil
+    local humanoid, root = drivenHumanoid, drivenRoot
+    drivenHumanoid, drivenRoot = nil, nil
+    if root and root.Parent and not root.Anchored then
+        pcall(function()
+            local velocity = root.AssemblyLinearVelocity
+            root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
+        end)
+    end
     if humanoid and humanoid.Parent then pcall(function() humanoid:Move(Vector3.new(0, 0, 0), false) end) end
 end
 local function setTargetMoveStatus(status)
@@ -1078,9 +1097,10 @@ local function onTargetMoveRender()
         releaseTargetMovement()
         return
     end
-    if not targetKeyDown(Enum.KeyCode.W) or targetKeyDown(Enum.KeyCode.S) then
+    if not (targetKeyDown(Enum.KeyCode.W) or targetKeyDown(Enum.KeyCode.A)
+        or targetKeyDown(Enum.KeyCode.S) or targetKeyDown(Enum.KeyCode.D)) then
         releaseTargetMovement()
-        setTargetMoveStatus("Target move: hold W; S keeps manual movement.")
+        setTargetMoveStatus("Target move: WASD relative to lock; release keys to stop.")
         return
     end
     local character = player.Character
@@ -1103,22 +1123,34 @@ local function onTargetMoveRender()
     local flat = Vector3.new(difference.X, 0, difference.Z)
     local distance = flat.Magnitude
     local forward = distance > 0.05 and flat / distance or Vector3.new(0, 0, 0)
-    local forwardScale = math.clamp((distance - AIM_ASSIST.StopDistance) / 1.5, 0, 1)
+    local longitudinal = (targetKeyDown(Enum.KeyCode.W) and 1 or 0) - (targetKeyDown(Enum.KeyCode.S) and 1 or 0)
+    local forwardScale = longitudinal > 0 and math.clamp((distance - AIM_ASSIST.StopDistance) / 1.5, 0, 1) or longitudinal
     local right = Vector3.new(-forward.Z, 0, forward.X)
     local strafe = (targetKeyDown(Enum.KeyCode.D) and 1 or 0) - (targetKeyDown(Enum.KeyCode.A) and 1 or 0)
     local direction = forward * forwardScale + right * strafe
     if direction.Magnitude > 1 then direction = direction.Unit end
-    if drivenHumanoid and drivenHumanoid ~= humanoid then releaseTargetMovement() end
-    local ok, movementError = pcall(function() humanoid:Move(direction, false) end)
-    if not ok then
+    if drivenRoot and drivenRoot ~= root then releaseTargetMovement() end
+    local speed = tonumber(humanoid.WalkSpeed) or 0
+    if speed <= 0 then
         releaseTargetMovement()
-        setTargetMoveStatus("Target move failed: " .. tostring(movementError))
+        setTargetMoveStatus("Target move unavailable: character walking speed is zero/custom controller.")
         return
     end
-    drivenHumanoid = humanoid
-    setTargetMoveStatus(distance <= AIM_ASSIST.StopDistance
-        and "Target move: close contact; W holds position, A/D strafe."
-        or string.format("Target move: approaching lock | %.1f studs", distance))
+    local ok, movementError = pcall(function()
+        local velocity = root.AssemblyLinearVelocity
+        root.AssemblyLinearVelocity = Vector3.new(direction.X * speed, velocity.Y, direction.Z * speed)
+    end)
+    if not ok then
+        releaseTargetMovement()
+        setTargetMoveStatus("Target physics failed: " .. tostring(movementError))
+        return
+    end
+    -- Optional standard animation input; physics direction above is world-relative.
+    pcall(function() humanoid:Move(direction, false) end)
+    drivenHumanoid, drivenRoot = humanoid, root
+    setTargetMoveStatus(longitudinal > 0 and distance <= AIM_ASSIST.StopDistance and strafe == 0
+        and "Target move: close contact; forward motion stopped."
+        or string.format("Target physics: %.1f studs | WASD relative to lock", distance))
 end
 
 connect(auraStatus:GetPropertyChangedSignal("Text"), refreshStatusHud)
@@ -1152,7 +1184,8 @@ connect(UIS.InputBegan, function(input, processed)
 end)
 connect(UIS.InputEnded, function(input)
     if input.KeyCode then aimMoveKeys[input.KeyCode] = nil end
-    if input.KeyCode == Enum.KeyCode.W then releaseTargetMovement() end
+    if not (targetKeyDown(Enum.KeyCode.W) or targetKeyDown(Enum.KeyCode.A)
+        or targetKeyDown(Enum.KeyCode.S) or targetKeyDown(Enum.KeyCode.D)) then releaseTargetMovement() end
     if input.UserInputType == Enum.UserInputType.MouseButton2 then aimRmbHeld = false end
 end)
 connect(UIS.InputChanged, function(input)
@@ -1164,6 +1197,17 @@ connect(UIS.InputChanged, function(input)
     end
 end)
 
+local function attackMatchesLock(hit)
+    if not aimEnabled or not aimLockCharacter then return true end
+    return hit.character == aimLockCharacter or (aimLockPlayer ~= nil and hit.target == aimLockPlayer)
+end
+local function recordAttackDistance(hit)
+    local camera = workspace.CurrentCamera
+    if camera then
+        lastAttackText = string.format("Last pulse: %.1f studs | damage NOT confirmed", (hit.position - camera.CFrame.Position).Magnitude)
+        refreshStatusHud()
+    end
+end
 connect(RunService.Heartbeat, function(dt)
     local now = os.clock()
     if (auraActiveTool or auraHeldClick) and now >= auraReleaseAt then
@@ -1226,6 +1270,7 @@ connect(RunService.Heartbeat, function(dt)
     end
     local hit, reason = crosshairTarget(character, TRIGGER.Range, TRIGGER.FriendlyFire)
     if not hit then auraStatus.Text = reason; return end
+    if not attackMatchesLock(hit) then auraStatus.Text = "Crosshair is not on the locked target."; return end
     local target = hit.target
     local targetName = hit.display or (target and (target.DisplayName or target.Name)) or hit.character.Name
     auraStatus.Text = "Crosshair: " .. targetName .. " · falling"
@@ -1250,6 +1295,7 @@ connect(RunService.Heartbeat, function(dt)
     fallAttackSpent = true
     attackReadyAt = now + TRIGGER_BOT.Cooldown
     auraActivationCount = auraActivationCount + 1
+    recordAttackDistance(hit)
     auraStatus.Text = "Single falling pulse on " .. targetName .. "; damage depends on game."
 end)
 
@@ -1298,6 +1344,7 @@ connect(RunService.Heartbeat, function(dt)
         botStatus.Text = reason
         return
     end
+    if not attackMatchesLock(hit) then botStatus.Text = "Crosshair is not on the locked target."; return end
     local target = hit.target
     local targetName = hit.display or (target and (target.DisplayName or target.Name)) or hit.character.Name
     local busy = botActiveTool ~= nil or botHeldClick ~= nil
@@ -1319,7 +1366,10 @@ connect(RunService.Heartbeat, function(dt)
     end
     local before = botStrikes
     botStrike(tool, falling, targetName)
-    if falling and botStrikes > before then fallAttackSpent = true end
+    if botStrikes > before then
+        if falling then fallAttackSpent = true end
+        recordAttackDistance(hit)
+    end
 end)
 
 pcall(function() RunService:UnbindFromRenderStep(AIM_RENDER_NAME) end)
@@ -1482,12 +1532,12 @@ connect(resetTarget.Activated, function()
 end)
 
 local targetMoveToggle = make("TextButton", {Name = "TargetMoveToggle", Position = UDim2.fromOffset(204, 235),
-    Size = UDim2.fromOffset(190, 24), Text = "W to target: ON", BackgroundColor3 = C.selected,
+    Size = UDim2.fromOffset(190, 24), Text = "Target movement: ON", BackgroundColor3 = C.selected,
     TextColor3 = C.accent, BorderSizePixel = 0, Font = Enum.Font.GothamMedium, TextSize = 11}, aimCard)
 round(targetMoveToggle, 6)
 connect(targetMoveToggle.Activated, function()
     AIM_ASSIST.TargetMove = not AIM_ASSIST.TargetMove
-    targetMoveToggle.Text = "W to target: " .. (AIM_ASSIST.TargetMove and "ON" or "OFF")
+    targetMoveToggle.Text = "Target movement: " .. (AIM_ASSIST.TargetMove and "ON" or "OFF")
     targetMoveToggle.TextColor3 = AIM_ASSIST.TargetMove and C.accent or C.dim
     releaseTargetMovement()
     aimLastDirection, aimOutputCharacter = nil, nil
@@ -1651,4 +1701,4 @@ connect(disposeEvent.Event, dispose)
 connect(gui.Destroying, dispose)
 selectCategory(selected)
 fit(true)
-print("[NetworkDLC Target Move v7] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
+print("[NetworkDLC Close Combat v8] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
