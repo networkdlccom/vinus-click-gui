@@ -2,8 +2,8 @@
 -- Прыжок ручной; бонус крита и подтверждение урона определяет код оружия игры.
 -- Aim Assist: удержание выбранного персонажа, ползунки Smooth и FOV.
 -- F6: крит, F7: триггер, F8: аим. Кнопка Bind на карточке меняет клавишу.
--- Target movement: WASD относительно цели; горизонтальная скорость локальной корневой детали.
--- Вертикальная скорость сохраняется. Наведение не приостанавливается при движении.
+-- Input steering: поворот через относительное движение мыши, W обрабатывает контроллер игры.
+-- Физика корневой детали не изменяется. Автоматического торможения у цели в этом режиме нет.
 -- Дальность выбора = Reach + 2 studs; счётчик означает импульсы, а не подтверждённые попадания.
 -- TriggerBot и TriggerCrit: один импульс только в падении + 35 мс; на земле не атакуют.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
@@ -25,7 +25,7 @@ if not parent then
 end
 
 local CONFIG = {
-    title = "NetworkDLC", subtitle = "Close Combat v8", width = 900, height = 620,
+    title = "NetworkDLC", subtitle = "Input Steer v9", width = 900, height = 620,
     toggleKey = Enum.KeyCode.RightShift,
     startOpen = true,
 }
@@ -703,8 +703,8 @@ local botCard, botToggle, botStatus = createModuleCard("TriggerBot",
     "triggerbot trigger bot auto attack aim crit critical jump fall custom weapon hotbar lmb click killstreak")
 
 local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
-    "Close-range lock. WASD controls world movement relative to the selected character.",
-    "W: approach · A/D: strafe · S: back · Acquire range = Reach + 2",
+    "Input steering sends mouse motion so the game uses the same heading for camera and W.",
+    "Native WASD · Relative mouse backend required · Acquire range = Reach + 2",
     "aimbot aim assist camera fov smooth target")
 
 local TRIGGER = {Range = 8, Interval = 0.5, ScanInterval = 0.02, FriendlyFire = false}
@@ -719,6 +719,7 @@ local AIM_ASSIST = {
     MaxTurnSpeed = 360, ManualPause = 0.2, MouseThreshold = 1.5,
     PauseWhileMoving = false, MovementResumeDelay = 0.15,
     TargetMove = true, StopDistance = 2.5,
+    MouseRadiansPerPixel = 0.0025, MaxMousePixels = 80,
     FriendlyFire = false, WallCheck = true,
 }
 local AIM_RENDER_NAME = "NetworkDLCAimAssist"
@@ -735,7 +736,7 @@ local aimLastDirection, aimOutputCharacter
 local aimVisibleTarget
 local drivenHumanoid, drivenRoot
 local releaseTargetMovement
-local targetMoveStatus = "Target move: WASD relative to locked target."
+local targetMoveStatus = "Input steering: waiting for a supported mouse input API."
 local lastAttackText = "Last pulse: none (pulses are not confirmed hits)."
 local aimResumeAt = 0
 local aimManualUntil = 0
@@ -1032,6 +1033,89 @@ local function aimMovementActive(humanoid)
     end
     return false
 end
+local mouseSteer = {yawGain = AIM_ASSIST.MouseRadiansPerPixel, pitchGain = AIM_ASSIST.MouseRadiansPerPixel,
+    remainderX = 0, remainderY = 0}
+local function normalizeAngle(angle)
+    return (angle + math.pi) % (2 * math.pi) - math.pi
+end
+local function viewAngles(direction)
+    return math.atan2(direction.X, -direction.Z), math.asin(math.clamp(direction.Y, -1, 1))
+end
+local function getMouseSteeringInput()
+    if mouseSteer.input then return mouseSteer.input end
+    local now = os.clock()
+    if mouseSteer.checkedAt and now - mouseSteer.checkedAt < 1 then return nil end
+    mouseSteer.checkedAt = now
+    local ok, virtual = pcall(function() return UIS:CreateVirtualInput() end)
+    if ok and virtual then
+        local methodOk, method = pcall(function() return virtual.SendMouseDelta end)
+        if methodOk and type(method) == "function" then
+            mouseSteer.input = {name = "VirtualInput.SendMouseDelta",
+                send = function(x, y) virtual:SendMouseDelta(Vector2.new(x, y)) end}
+            return mouseSteer.input
+        end
+    end
+    local relativeOk, relative = pcall(function() return mousemoverel end)
+    if relativeOk and type(relative) == "function" then
+        mouseSteer.input = {name = "relative mouse", send = relative}
+        return mouseSteer.input
+    end
+    return nil
+end
+local function resetMouseSteering()
+    mouseSteer.lastSent, mouseSteer.turnSign = nil, nil
+    mouseSteer.remainderX, mouseSteer.remainderY = 0, 0
+end
+local function steerUsingMouse(camera, target, dt)
+    local input = getMouseSteeringInput()
+    if not input then return false, "No supported relative mouse input API; steering is inactive." end
+    if UIS.MouseBehavior ~= Enum.MouseBehavior.LockCenter and UIS.MouseBehavior ~= Enum.MouseBehavior.LockCurrentPosition then
+        resetMouseSteering()
+        return false, "Input steering: mouse must be locked in first-person view."
+    end
+    local now = os.clock()
+    local yaw, pitch = viewAngles(camera.CFrame.LookVector)
+    local last = mouseSteer.lastSent
+    if last and now - last.time > 0 and now - last.time < 0.15 then
+        local function learn(current, change, pixels)
+            if math.abs(pixels) < 2 then return current end
+            local ratio = change / pixels
+            if ratio > 0.00015 and ratio < 0.02 then return current * 0.85 + ratio * 0.15 end
+            return current
+        end
+        mouseSteer.yawGain = learn(mouseSteer.yawGain, normalizeAngle(yaw - last.yaw), last.x)
+        mouseSteer.pitchGain = learn(mouseSteer.pitchGain, last.pitch - pitch, last.y)
+    end
+    local direction = (target.part.Position - camera.CFrame.Position).Unit
+    local desiredYaw, desiredPitch = viewAngles(direction)
+    local yawError, pitchError = normalizeAngle(desiredYaw - yaw), pitch - desiredPitch
+    -- Keep one turning direction near 180 degrees rather than flip each frame.
+    if math.abs(yawError) > math.rad(150) then
+        mouseSteer.turnSign = mouseSteer.turnSign or (yawError >= 0 and 1 or -1)
+        yawError = math.abs(yawError) * mouseSteer.turnSign
+    else
+        mouseSteer.turnSign = nil
+    end
+    local alpha = AIM_ASSIST.Smoothness <= 0 and 1
+        or 1 - math.exp(-(60 / (1 + AIM_ASSIST.Smoothness / 10)) * math.min(dt, 0.05))
+    local limit = math.rad(AIM_ASSIST.MaxTurnSpeed) * math.min(dt, 0.05)
+    local dx = math.clamp(yawError * alpha, -limit, limit) / mouseSteer.yawGain
+    local dy = math.clamp(pitchError * alpha, -limit, limit) / mouseSteer.pitchGain
+    if math.abs(yawError) < 0.0015 then dx = 0; mouseSteer.remainderX = 0 end
+    if math.abs(pitchError) < 0.0015 then dy = 0; mouseSteer.remainderY = 0 end
+    dx = math.clamp(dx + mouseSteer.remainderX, -AIM_ASSIST.MaxMousePixels, AIM_ASSIST.MaxMousePixels)
+    dy = math.clamp(dy + mouseSteer.remainderY, -AIM_ASSIST.MaxMousePixels, AIM_ASSIST.MaxMousePixels)
+    local x, y = math.floor(dx + 0.5), math.floor(dy + 0.5)
+    mouseSteer.remainderX, mouseSteer.remainderY = dx - x, dy - y
+    if x == 0 and y == 0 then mouseSteer.lastSent = nil; return true, input.name end
+    local sent, inputError = pcall(input.send, x, y)
+    if not sent then
+        resetMouseSteering()
+        return false, "Mouse steering failed: " .. tostring(inputError)
+    end
+    mouseSteer.lastSent = {time = now, yaw = yaw, pitch = pitch, x = x, y = y}
+    return true, input.name
+end
 local function onAimRender(dt)
     aimVisibleTarget = nil
     if not aimEnabled then return end
@@ -1039,6 +1123,7 @@ local function onAimRender(dt)
     if not canRunModule() then
         status = "Paused."
         aimLastDirection, aimOutputCharacter = nil, nil
+        resetMouseSteering()
     else
         status = string.format("No nearby enemy: acquire range %.1f studs", TRIGGER_BOT.Range + AIM_ASSIST.ApproachMargin)
         local character = player.Character
@@ -1050,6 +1135,17 @@ local function onAimRender(dt)
             local target = findAimTarget(camera, character)
             if target then
                 aimVisibleTarget = target
+                if AIM_ASSIST.TargetMove then
+                    local ok, detail = steerUsingMouse(camera, target, dt)
+                    if ok then
+                        status = string.format("Input lock: %s | %.1f studs | Smooth %d", target.display, target.distance, AIM_ASSIST.Smoothness)
+                        targetMoveStatus = "Input steering: " .. detail .. "; W remains native to the game."
+                    else
+                        status, targetMoveStatus = detail, detail
+                    end
+                    if status ~= aimLastStatus then aimLastStatus = status; aimStatus.Text = status end
+                    return
+                end
                 local position = camera.CFrame.Position
                 local base = camera.CFrame
                 if aimLastDirection and aimOutputCharacter == target.character then
@@ -1079,78 +1175,13 @@ local function onAimRender(dt)
 end
 
 releaseTargetMovement = function()
-    local humanoid, root = drivenHumanoid, drivenRoot
     drivenHumanoid, drivenRoot = nil, nil
-    if root and root.Parent and not root.Anchored then
-        pcall(function()
-            local velocity = root.AssemblyLinearVelocity
-            root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
-        end)
-    end
-    if humanoid and humanoid.Parent then pcall(function() humanoid:Move(Vector3.new(0, 0, 0), false) end) end
-end
-local function setTargetMoveStatus(status)
-    if status ~= targetMoveStatus then targetMoveStatus = status; refreshStatusHud() end
+    resetMouseSteering()
 end
 local function onTargetMoveRender()
-    if not aimEnabled or not AIM_ASSIST.TargetMove or not canRunModule() then
-        releaseTargetMovement()
-        return
+    if not aimEnabled or not canRunModule() or not AIM_ASSIST.TargetMove then
+        resetMouseSteering()
     end
-    if not (targetKeyDown(Enum.KeyCode.W) or targetKeyDown(Enum.KeyCode.A)
-        or targetKeyDown(Enum.KeyCode.S) or targetKeyDown(Enum.KeyCode.D)) then
-        releaseTargetMovement()
-        setTargetMoveStatus("Target move: WASD relative to lock; release keys to stop.")
-        return
-    end
-    local character = player.Character
-    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    local root = character and character:FindFirstChild("HumanoidRootPart")
-    if not humanoid or humanoid.Health <= 0 or not root then releaseTargetMovement(); return end
-    if root.Anchored then
-        releaseTargetMovement()
-        setTargetMoveStatus("Target move unavailable: anchored/custom character controller.")
-        return
-    end
-    local target = aimVisibleTarget
-    if not target or not target.character:IsDescendantOf(workspace) then
-        releaseTargetMovement()
-        setTargetMoveStatus("Target move: waiting for a visible locked target.")
-        return
-    end
-    local targetRoot = target.character:FindFirstChild("HumanoidRootPart") or target.part
-    local difference = targetRoot.Position - root.Position
-    local flat = Vector3.new(difference.X, 0, difference.Z)
-    local distance = flat.Magnitude
-    local forward = distance > 0.05 and flat / distance or Vector3.new(0, 0, 0)
-    local longitudinal = (targetKeyDown(Enum.KeyCode.W) and 1 or 0) - (targetKeyDown(Enum.KeyCode.S) and 1 or 0)
-    local forwardScale = longitudinal > 0 and math.clamp((distance - AIM_ASSIST.StopDistance) / 1.5, 0, 1) or longitudinal
-    local right = Vector3.new(-forward.Z, 0, forward.X)
-    local strafe = (targetKeyDown(Enum.KeyCode.D) and 1 or 0) - (targetKeyDown(Enum.KeyCode.A) and 1 or 0)
-    local direction = forward * forwardScale + right * strafe
-    if direction.Magnitude > 1 then direction = direction.Unit end
-    if drivenRoot and drivenRoot ~= root then releaseTargetMovement() end
-    local speed = tonumber(humanoid.WalkSpeed) or 0
-    if speed <= 0 then
-        releaseTargetMovement()
-        setTargetMoveStatus("Target move unavailable: character walking speed is zero/custom controller.")
-        return
-    end
-    local ok, movementError = pcall(function()
-        local velocity = root.AssemblyLinearVelocity
-        root.AssemblyLinearVelocity = Vector3.new(direction.X * speed, velocity.Y, direction.Z * speed)
-    end)
-    if not ok then
-        releaseTargetMovement()
-        setTargetMoveStatus("Target physics failed: " .. tostring(movementError))
-        return
-    end
-    -- Optional standard animation input; physics direction above is world-relative.
-    pcall(function() humanoid:Move(direction, false) end)
-    drivenHumanoid, drivenRoot = humanoid, root
-    setTargetMoveStatus(longitudinal > 0 and distance <= AIM_ASSIST.StopDistance and strafe == 0
-        and "Target move: close contact; forward motion stopped."
-        or string.format("Target physics: %.1f studs | WASD relative to lock", distance))
 end
 
 connect(auraStatus:GetPropertyChangedSignal("Text"), refreshStatusHud)
@@ -1184,8 +1215,7 @@ connect(UIS.InputBegan, function(input, processed)
 end)
 connect(UIS.InputEnded, function(input)
     if input.KeyCode then aimMoveKeys[input.KeyCode] = nil end
-    if not (targetKeyDown(Enum.KeyCode.W) or targetKeyDown(Enum.KeyCode.A)
-        or targetKeyDown(Enum.KeyCode.S) or targetKeyDown(Enum.KeyCode.D)) then releaseTargetMovement() end
+
     if input.UserInputType == Enum.UserInputType.MouseButton2 then aimRmbHeld = false end
 end)
 connect(UIS.InputChanged, function(input)
@@ -1532,12 +1562,12 @@ connect(resetTarget.Activated, function()
 end)
 
 local targetMoveToggle = make("TextButton", {Name = "TargetMoveToggle", Position = UDim2.fromOffset(204, 235),
-    Size = UDim2.fromOffset(190, 24), Text = "Target movement: ON", BackgroundColor3 = C.selected,
+    Size = UDim2.fromOffset(190, 24), Text = "Input steering: ON", BackgroundColor3 = C.selected,
     TextColor3 = C.accent, BorderSizePixel = 0, Font = Enum.Font.GothamMedium, TextSize = 11}, aimCard)
 round(targetMoveToggle, 6)
 connect(targetMoveToggle.Activated, function()
     AIM_ASSIST.TargetMove = not AIM_ASSIST.TargetMove
-    targetMoveToggle.Text = "Target movement: " .. (AIM_ASSIST.TargetMove and "ON" or "OFF")
+    targetMoveToggle.Text = "Input steering: " .. (AIM_ASSIST.TargetMove and "ON" or "OFF")
     targetMoveToggle.TextColor3 = AIM_ASSIST.TargetMove and C.accent or C.dim
     releaseTargetMovement()
     aimLastDirection, aimOutputCharacter = nil, nil
@@ -1701,4 +1731,4 @@ connect(disposeEvent.Event, dispose)
 connect(gui.Destroying, dispose)
 selectCategory(selected)
 fit(true)
-print("[NetworkDLC Close Combat v8] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
+print("[NetworkDLC Input Steer v9] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
