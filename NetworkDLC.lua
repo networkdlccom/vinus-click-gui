@@ -23,7 +23,7 @@ if not parent then
 end
 
 local CONFIG = {
-    title = "NetworkDLC", subtitle = "Fall Pulse v3", width = 900, height = 620,
+    title = "NetworkDLC", subtitle = "Fall Detect v4", width = 900, height = 620,
     toggleKey = Enum.KeyCode.RightShift,
     startOpen = true,
 }
@@ -703,6 +703,8 @@ local aimManualUntil = 0
 local aimMoveKeys = {}
 local aimRmbHeld = false
 local fallAttackSpent = false
+local motion = {falling = false, reset = true, source = "waiting", vy = 0}
+local motionText = "Motion: waiting for sample"
 local fallingSince
 local attackReadyAt = 0
 local aimEnabled = false
@@ -734,6 +736,7 @@ local function refreshStatusHud()
         active = active + 1
         lines[#lines + 1] = "AimAssist | " .. aimStatus.Text
     end
+    if active > 0 then lines[#lines + 1] = motionText end
     statusHud.Visible = alive and not stage.Visible and active > 0
     statusHud.Text = table.concat(lines, "\n")
     statusHud.Size = UDim2.fromOffset(520, 12 + math.max(#lines, 1) * 17)
@@ -775,9 +778,86 @@ local function setBotEnabled(enabled)
     botStatus.Text = enabled and "Close menu, hold a weapon and aim at a target. Tool or custom LMB." or "Disabled"
     refreshStatusHud()
 end
+-- Custom movement may leave Humanoid.FloorMaterial and assembly velocity unchanged.
+-- Prefer physical velocity, then measured root displacement. A camera fallback is
+-- armed only by a real jump request, a visible rise, and a stationary proxy root.
+local function beginMotionJump()
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local camera = workspace.CurrentCamera
+    if not root or not camera then return end
+    motion.jumpAt = os.clock()
+    motion.jumpRoot = root
+    motion.baseRootY = root.Position.Y
+    motion.baseCameraY = camera.CFrame.Position.Y
+    motion.rootRise, motion.cameraRise, motion.rootTravel = 0, 0, 0
+    motion.cameraDescent = 0
+end
+local function updateVerticalMotion(now, humanoid, root)
+    motion.reset, motion.falling = false, false
+    if not humanoid or humanoid.Health <= 0 or not root then
+        motion.root, motion.time, motion.jumpAt = nil, nil, nil
+        motion.reset, motion.source, motion.vy = true, "no character", 0
+        return
+    end
+    local camera = workspace.CurrentCamera
+    local rootY = root.Position.Y
+    local cameraY = camera and camera.CFrame.Position.Y
+    local sampleDt = motion.time and now - motion.time or 0
+    local sameRoot = motion.root == root
+    local measuredVy, cameraVy = 0, 0
+    if sameRoot and sampleDt > 0 and sampleDt <= 0.15 then
+        measuredVy = (rootY - motion.rootY) / sampleDt
+        if cameraY and motion.cameraY then cameraVy = (cameraY - motion.cameraY) / sampleDt end
+    end
+    if not sameRoot and motion.root ~= nil then motion.jumpAt = nil end
+    motion.root, motion.rootY, motion.cameraY, motion.time = root, rootY, cameraY, now
+    local physicsVy = root.AssemblyLinearVelocity.Y
+    local airborne = humanoid.FloorMaterial == Enum.Material.Air
+    local jumpActive = motion.jumpAt and motion.jumpRoot == root and now - motion.jumpAt <= 2.5
+    if jumpActive then
+        motion.rootRise = math.max(motion.rootRise, rootY - motion.baseRootY)
+        motion.rootTravel = math.max(motion.rootTravel, math.abs(rootY - motion.baseRootY))
+        if cameraY then motion.cameraRise = math.max(motion.cameraRise, cameraY - motion.baseCameraY) end
+    end
+    local minSpeed = TRIGGER_BOT.FallSpeed
+    motion.source, motion.vy = "ground/ascending", physicsVy
+    if airborne and physicsVy <= -minSpeed then
+        motion.falling, motion.source, motion.vy = true, "physics", physicsVy
+    elseif measuredVy <= -minSpeed and (airborne or (jumpActive and motion.rootRise >= 0.3)) then
+        motion.falling, motion.source, motion.vy = true, "root displacement", measuredVy
+    elseif jumpActive and motion.rootTravel < 0.15 and motion.cameraRise >= 0.6 and cameraY
+        and cameraY > motion.baseCameraY + 0.1 then
+        if cameraVy <= -minSpeed then
+            motion.cameraDescent = motion.cameraDescent + sampleDt
+        else
+            motion.cameraDescent = 0
+        end
+        -- Two short samples of downward eye motion reject a single camera shake.
+        motion.falling = motion.cameraDescent >= 0.015
+        motion.source, motion.vy = "jump camera (proxy root)", cameraVy
+    end
+    if jumpActive then
+        local rootLanded = motion.rootRise >= 0.3 and rootY <= motion.baseRootY + 0.1
+        local cameraLanded = motion.rootTravel < 0.15 and motion.cameraRise >= 0.6
+            and cameraY and cameraY <= motion.baseCameraY + 0.1
+        if rootLanded or cameraLanded then
+            motion.jumpAt, motion.falling, motion.reset = nil, false, true
+            motion.source = "landed"
+        end
+    elseif not airborne or physicsVy > 0 or measuredVy > minSpeed then
+        motion.reset = true
+    end
+    if not sameRoot then motion.reset = true end
+    motionText = string.format("Motion: %s | measured Y: %.1f | physics Y: %.1f | floor: %s",
+        motion.source, motion.vy, physicsVy, tostring(humanoid.FloorMaterial))
+    if not motion.hudAt or now - motion.hudAt >= 0.1 then
+        motion.hudAt = now
+        refreshStatusHud()
+    end
+end
 local function isFallingPhase(humanoid, rootPart)
-    return humanoid.FloorMaterial == Enum.Material.Air
-        and rootPart.AssemblyLinearVelocity.Y <= -TRIGGER_BOT.FallSpeed
+    return motion.root == rootPart and motion.falling
 end
 local function botStrike(tool, critical, targetName, flatPrefix)
     local now = os.clock()
@@ -916,6 +996,9 @@ local function isMovementKey(key)
         or key == Enum.KeyCode.Left or key == Enum.KeyCode.Right
 end
 connect(UIS.InputBegan, function(input, processed)
+    if input.KeyCode == Enum.KeyCode.Space and windowFocused and not stage.Visible and not UIS:GetFocusedTextBox() then
+        beginMotionJump()
+    end
     if not processed and not stage.Visible and not UIS:GetFocusedTextBox() then
         if isMovementKey(input.KeyCode) then aimMoveKeys[input.KeyCode] = true end
         if input.UserInputType == Enum.UserInputType.MouseButton2 then aimRmbHeld = true end
@@ -945,10 +1028,8 @@ connect(RunService.Heartbeat, function(dt)
     local fallingCharacter = player.Character
     local fallingHumanoid = fallingCharacter and fallingCharacter:FindFirstChildOfClass("Humanoid")
     local fallingRoot = fallingCharacter and fallingCharacter:FindFirstChild("HumanoidRootPart")
-    if not fallingHumanoid or not fallingRoot or fallingHumanoid.FloorMaterial ~= Enum.Material.Air
-        or fallingRoot.AssemblyLinearVelocity.Y > 0 then
-        fallAttackSpent = false
-    end
+    updateVerticalMotion(now, fallingHumanoid, fallingRoot)
+    if motion.reset then fallAttackSpent = false end
     local fallingNow = fallingHumanoid and fallingHumanoid.Health > 0 and fallingRoot
         and isFallingPhase(fallingHumanoid, fallingRoot)
     if fallingNow then
@@ -1322,4 +1403,4 @@ connect(disposeEvent.Event, dispose)
 connect(gui.Destroying, dispose)
 selectCategory(selected)
 fit(true)
-print("[NetworkDLC Fall Pulse v3] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
+print("[NetworkDLC Fall Detect v4] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
