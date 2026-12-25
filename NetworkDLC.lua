@@ -1,8 +1,8 @@
 -- NetworkDLC — GUI, TriggerCrit, TriggerBot и Aim Assist: Tool или LMB-клик для кастомных оружий.
 -- Прыжок ручной; бонус крита и подтверждение урона определяет код оружия игры.
--- Aim Assist: ближайший видимый противник, плавность и приоритет ручного движения мыши.
+-- Aim Assist: удержание выбранного персонажа, ползунки Smooth и FOV.
 -- F6: крит, F7: триггер, F8: аим. Кнопка Bind на карточке меняет клавишу.
--- Аим работает и при движении; ручное движение мышью ослабляет доводку.
+-- Reset target сбрасывает цель. Reach: настраиваемый предел расстояния до попадания луча.
 -- TriggerBot и TriggerCrit: один импульс только в падении + 35 мс; на земле не атакуют.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
 -- RightShift: открыть/скрыть. Escape / крестик / фон: скрыть.
@@ -23,7 +23,7 @@ if not parent then
 end
 
 local CONFIG = {
-    title = "NetworkDLC", subtitle = "Fall Detect v4", width = 900, height = 620,
+    title = "NetworkDLC", subtitle = "Aim Lock v5", width = 900, height = 620,
     toggleKey = Enum.KeyCode.RightShift,
     startOpen = true,
 }
@@ -261,14 +261,13 @@ local function createModuleCard(name, description, hint, keywords)
     status.Size = UDim2.new(1, -36, 0, 50)
     status.TextYAlignment = Enum.TextYAlignment.Top
     modules[#modules + 1] = {
-        name = name, category = "Combat", card = card,
+        name = name, category = "Combat", card = card, height = MODULE_CARD_HEIGHT,
         haystack = (name .. " " .. description .. " " .. hint .. " " .. keywords .. " combat"):lower(),
     }
     return card, toggle, status
 end
 
 -- Общие проверки целей.
-local TARGET_TOLERANCE = 2.4
 local TARGET_SCAN_LENGTH = 300
 local VISUAL_CACHE_INTERVAL = 0.3
 local visualCache, visualCacheAt = {}, nil
@@ -463,6 +462,25 @@ local function rayParams(excluded)
     return params
 end
 
+local function bodyRayDistance(part, origin, direction)
+    local cf = part.CFrame
+    local localOrigin = cf and cf:PointToObjectSpace(origin) or origin - part.Position
+    local localDirection = cf and cf:VectorToObjectSpace(direction) or direction
+    local half = part.Size * 0.5
+    local near, far = 0, TARGET_SCAN_LENGTH
+    for _, axis in ipairs({"X", "Y", "Z"}) do
+        local o, d, h = localOrigin[axis], localDirection[axis], half[axis]
+        if math.abs(d) < 0.000001 then
+            if o < -h or o > h then return nil end
+        else
+            local first, last = (-h - o) / d, (h - o) / d
+            if first > last then first, last = last, first end
+            near, far = math.max(near, first), math.min(far, last)
+            if near > far then return nil end
+        end
+    end
+    return near
+end
 local function crosshairTarget(localCharacter, maxRange, friendlyFire)
     local camera = workspace.CurrentCamera
     if not camera then return nil, "No camera." end
@@ -495,8 +513,8 @@ local function crosshairTarget(localCharacter, maxRange, friendlyFire)
         if hasForceField(targetCharacter, target) then
             return nil, "Target has spawn protection."
         end
-        if (result.Position - localRoot.Position).Magnitude > maxRange then
-            return nil, "Crosshair target is out of range."
+        if (result.Position - origin).Magnitude > maxRange then
+            return nil, string.format("Out of reach: %.1f / %.1f studs", (result.Position - origin).Magnitude, maxRange)
         end
         local excluded, seen = {localCharacter, camera, targetCharacter}, {}
         for _, item in ipairs(excluded) do seen[item] = true end
@@ -513,10 +531,9 @@ local function crosshairTarget(localCharacter, maxRange, friendlyFire)
             humanoid = targetHumanoid, root = targetRoot, position = result.Position, mode = "ray" }
     end
 
-    -- Резервный поиск: луч центра не попал в персонажа (кастомные хитбоксы, клоны-модели,
-    -- боты без Player, декор перед целью). Ищем живого врага в узком цилиндре вокруг прицела.
+    -- Intersect actual body boxes. Do not attack an empty gap beside a character.
     local candidates = targetCandidates()
-    local best, bestPerp, blockedDesc = nil, math.huge, nil
+    local best, bestDepth, blockedDesc = nil, math.huge, nil
     for _, candidate in ipairs(candidates) do
         local teammate = candidate.player and isTeammate(candidate.player, friendlyFire) or false
         if not teammate and not hasForceField(candidate.character, candidate.player) then
@@ -524,20 +541,17 @@ local function crosshairTarget(localCharacter, maxRange, friendlyFire)
             local parts = {}
             collectBodyParts(candidate.character, parts, 0)
             for _, part in ipairs(parts) do
-                local offset = part.Position - origin
-                local along = offset:Dot(look)
-                if along > 0.5 and along <= maxRange then
-                    local perp = (offset - look * along).Magnitude
-                    if perp <= TARGET_TOLERANCE and perp < bestPerp then
-                        local obstruction = workspace:Raycast(origin, offset, rayParams(excluded))
-                        if obstruction then
-                            blockedDesc = blockedDesc or describeHit(obstruction.Instance)
-                        else
-                            bestPerp = perp
-                            best = { target = candidate.player, display = candidate.display,
-                                character = candidate.character, humanoid = candidate.humanoid,
-                                root = candidate.root, position = part.Position, mode = "scan" }
-                        end
+                local depth = bodyRayDistance(part, origin, look)
+                if depth and depth > 0.05 and depth <= maxRange and depth < bestDepth then
+                    local point = origin + look * depth
+                    local obstruction = workspace:Raycast(origin, point - origin, rayParams(excluded))
+                    if obstruction then
+                        blockedDesc = blockedDesc or describeHit(obstruction.Instance)
+                    else
+                        bestDepth = depth
+                        best = {target = candidate.player, display = candidate.display,
+                            character = candidate.character, humanoid = candidate.humanoid,
+                            root = candidate.root, position = point, mode = "body ray"}
                     end
                 end
             end
@@ -667,27 +681,28 @@ end
 -- Карточки и состояние модулей.
 local auraCard, auraToggle, auraStatus = createModuleCard("TriggerCrit",
     "Activates the equipped Tool on a crosshair target only while falling; uses LMB click for custom weapons.",
-    "Range 24 · Cooldown 0.5 s · Fall + 35 ms · One click per jump",
+    "Shared reach setting · Cooldown 0.5 s · Fall + 35 ms · One pulse",
     "triggercrit critical crosshair falling custom weapon lmb click killstreak")
 
 local botCard, botToggle, botStatus = createModuleCard("TriggerBot",
     "One attack pulse on the crosshair target only while falling after a jump.",
-    "Falling only + 35 ms · Cooldown 0.5 s · Press and release together",
+    "Fall + 35 ms · Cooldown 0.5 s · Reach is adjustable below",
     "triggerbot trigger bot auto attack aim crit critical jump fall custom weapon hotbar lmb click killstreak")
 
 local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
-    "Smooth assist toward the nearest visible enemy. Move the mouse to aim freely.",
-    "Nearest in FOV 35° · Smooth · Manual input reduces assist strength",
+    "Locks one visible enemy. Smooth controls tracking; Reset selects a new target.",
+    "FOV 65° default · Target lock · Larger Smooth = slower camera",
     "aimbot aim assist camera fov smooth target")
 
-local TRIGGER = {Range = 24, Interval = 0.5, ScanInterval = 0.02, FriendlyFire = false}
+local TRIGGER = {Range = 8, Interval = 0.5, ScanInterval = 0.02, FriendlyFire = false}
 local TRIGGER_BOT = {
-    Range = 24, Interval = 0.18, ScanInterval = 0.02, FriendlyFire = false,
+    Range = 8, Interval = 0.18, ScanInterval = 0.02, FriendlyFire = false,
     FallSpeed = 1, FallDelay = 0.035, Pulse = 0.025, Cooldown = 0.5,
 }
 local AIM_ASSIST = {
-    FOV = 35, Range = 300, Smoothness = 5, Part = "UpperTorso",
-    MaxTurnSpeed = 65, ManualPause = 0.2, MouseThreshold = 1.5,
+    FOV = 65, Range = 300, Smoothness = 40, Part = "UpperTorso",
+    LostSightGrace = 0.2,
+    MaxTurnSpeed = 360, ManualPause = 0.2, MouseThreshold = 1.5,
     RequireRMBWhileMoving = false,
     FriendlyFire = false, WallCheck = true,
 }
@@ -699,6 +714,8 @@ local auraActivationCount, auraEquippedName = 0, "none"
 local botEnabled, botElapsed, botNextAttack = false, 0, 0
 local botActiveTool, botHeldClick, botReleaseAt = nil, nil, 0
 local botStrikes, botCritStrikes, botEquippedName = 0, 0, "none"
+local aimLockCharacter, aimLockPlayer, aimBlockedSince
+local aimLastDirection, aimOutputCharacter
 local aimManualUntil = 0
 local aimMoveKeys = {}
 local aimRmbHeld = false
@@ -890,6 +907,8 @@ end
 local function setAimEnabled(enabled)
     aimEnabled = enabled
     aimManualUntil = 0
+    aimLockCharacter, aimLockPlayer, aimBlockedSince = nil, nil, nil
+    aimLastDirection, aimOutputCharacter = nil, nil
     paintToggle(aimToggle, enabled)
     aimLastStatus = enabled and "Searching for a target..." or "Disabled"
     aimStatus.Text = aimLastStatus
@@ -904,36 +923,59 @@ local function aimTargetPart(character)
     end
 end
 local function findAimTarget(camera, localCharacter)
-    local localRoot = localCharacter:FindFirstChild("HumanoidRootPart")
-    if not localRoot then return nil end
     local origin, look = camera.CFrame.Position, camera.CFrame.LookVector
     local cosLimit = math.cos(math.rad(AIM_ASSIST.FOV))
-    local best, bestDistance, bestAngle = nil, math.huge, math.huge
     local candidates = targetCandidates()
+    local now = os.clock()
+    local function inspect(candidate, requireFov)
+        if candidate.player and isTeammate(candidate.player, AIM_ASSIST.FriendlyFire) then return nil end
+        if hasForceField(candidate.character, candidate.player) then return nil end
+        local part = aimTargetPart(candidate.character)
+        if not part then return nil end
+        local offset = part.Position - origin
+        local distance = offset.Magnitude
+        if distance <= 0.05 or distance > AIM_ASSIST.Range then return nil end
+        local dot = look:Dot(offset / distance)
+        if requireFov and dot < cosLimit then return nil end
+        if AIM_ASSIST.WallCheck then
+            local params = rayParams(candidateExclusions(candidate, candidates, localCharacter, camera))
+            if workspace:Raycast(origin, offset, params) then return nil, "blocked" end
+        end
+        return {player = candidate.player, character = candidate.character,
+            part = part, distance = distance, display = candidate.display}
+    end
+    -- Keep the exact model while it exists; a closer passerby cannot steal the lock.
     for _, candidate in ipairs(candidates) do
-        local teammate = candidate.player and isTeammate(candidate.player, AIM_ASSIST.FriendlyFire)
-        if not teammate and not hasForceField(candidate.character, candidate.player) then
-            local part = aimTargetPart(candidate.character)
-            if part then
-                local offset = part.Position - origin
-                local distance = (candidate.root.Position - localRoot.Position).Magnitude
-                if offset.Magnitude > 0.05 and distance <= AIM_ASSIST.Range then
-                    local dot = look:Dot(offset.Unit)
-                    if dot >= cosLimit then
-                        local params = rayParams(candidateExclusions(candidate, candidates, localCharacter, camera))
-                        local visible = not AIM_ASSIST.WallCheck or workspace:Raycast(origin, offset, params) == nil
-                        local angle = math.acos(math.clamp(dot, -1, 1))
-                        if visible and (distance < bestDistance - 0.01
-                            or (math.abs(distance - bestDistance) <= 0.01 and angle < bestAngle)) then
-                            bestDistance, bestAngle = distance, angle
-                            best = {player = candidate.player, character = candidate.character,
-                                part = part, angle = angle, distance = distance, display = candidate.display}
-                        end
-                    end
-                end
+        if candidate.character == aimLockCharacter then
+            local target, reason = inspect(candidate, false)
+            if target then aimBlockedSince = nil; return target end
+            if reason == "blocked" then
+                aimBlockedSince = aimBlockedSince or now
+                if now - aimBlockedSince < AIM_ASSIST.LostSightGrace then return nil end
+            end
+            break
+        end
+    end
+    local best, bestDistance = nil, math.huge
+    -- When a visual clone is replaced, prefer the same player's new valid model.
+    if aimLockPlayer then
+        for _, candidate in ipairs(candidates) do
+            if candidate.player == aimLockPlayer then
+                local target = inspect(candidate, false)
+                if target and target.distance < bestDistance then bestDistance, best = target.distance, target end
             end
         end
     end
+    if not best then
+        for _, candidate in ipairs(candidates) do
+            local target = inspect(candidate, true)
+            if target and target.distance < bestDistance then bestDistance, best = target.distance, target end
+        end
+    end
+    local newCharacter = best and best.character or nil
+    if newCharacter ~= aimLockCharacter then aimLastDirection, aimOutputCharacter = nil, nil end
+    aimLockCharacter, aimLockPlayer = newCharacter, best and best.player or nil
+    aimBlockedSince = nil
     return best
 end
 local function onAimRender(dt)
@@ -941,6 +983,7 @@ local function onAimRender(dt)
     local status
     if not canRunModule() then
         status = "Paused."
+        aimLastDirection, aimOutputCharacter = nil, nil
     else
         status = "No visible enemy in FOV."
         local character = player.Character
@@ -954,19 +997,25 @@ local function onAimRender(dt)
         elseif camera then
             local target = findAimTarget(camera, character)
             if target then
-                local cameraCFrame = camera.CFrame
-                local desired = CFrame.lookAt(cameraCFrame.Position, target.part.Position)
+                local position = camera.CFrame.Position
+                local base = camera.CFrame
+                if aimLastDirection and aimOutputCharacter == target.character then
+                    base = CFrame.lookAt(position, position + aimLastDirection)
+                end
+                local desired = CFrame.lookAt(position, target.part.Position)
+                local angle = math.acos(math.clamp(base.LookVector:Dot(desired.LookVector), -1, 1))
                 local alpha = 1
                 if AIM_ASSIST.Smoothness > 0 then
-                    alpha = 1 - math.exp(-AIM_ASSIST.Smoothness * math.min(dt, 0.05))
+                    local rate = 60 / (1 + AIM_ASSIST.Smoothness / 10)
+                    alpha = 1 - math.exp(-rate * math.min(dt, 0.05))
+                    if angle > 0.0001 then
+                        alpha = math.min(alpha, math.rad(AIM_ASSIST.MaxTurnSpeed) * math.min(dt, 0.05) / angle)
+                    end
                 end
-                if os.clock() < aimManualUntil then alpha = alpha * 0.15 end
-                -- Bound rotation per frame so strafing targets cannot jerk the camera.
-                if target.angle > 0.0001 then
-                    alpha = math.min(alpha, math.rad(AIM_ASSIST.MaxTurnSpeed) * math.min(dt, 0.05) / target.angle)
-                end
-                camera.CFrame = cameraCFrame:Lerp(desired, math.clamp(alpha, 0, 1))
-                status = string.format("Nearest: %s · %.1f studs", target.display or target.player.DisplayName, target.distance)
+                local output = base:Lerp(desired, math.clamp(alpha, 0, 1))
+                camera.CFrame = output
+                aimLastDirection, aimOutputCharacter = output.LookVector, target.character
+                status = string.format("Lock: %s | %.1f studs | Smooth %d", target.display, target.distance, AIM_ASSIST.Smoothness)
             end
         end
     end
@@ -1176,7 +1225,7 @@ connect(RunService.Heartbeat, function(dt)
 end)
 
 pcall(function() RunService:UnbindFromRenderStep(AIM_RENDER_NAME) end)
-RunService:BindToRenderStep(AIM_RENDER_NAME, Enum.RenderPriority.Camera.Value + 1, onAimRender)
+RunService:BindToRenderStep(AIM_RENDER_NAME, Enum.RenderPriority.Last.Value + 1, onAimRender)
 
 footer.Text = "NETWORKDLC  /  COMBAT MODULES"
 setAuraEnabled(false)
@@ -1249,19 +1298,103 @@ local function handleModuleKey(input, processed)
     return false
 end
 
+local function resizeModule(card, height)
+    card.Size = UDim2.new(1, -8, 0, height)
+    for _, module in ipairs(modules) do if module.card == card then module.height = height end end
+end
+local function addSlider(card, name, label, minimum, maximum, initial, step, y, changed, suffix)
+    local labelText = text(card, "", 18, y, 390, 22, 11, C.dim)
+    labelText.Name = name .. "Value"
+    local track = make("TextButton", {
+        Name = name .. "Track", Position = UDim2.new(0, 18, 0, y + 25),
+        Size = UDim2.new(1, -36, 0, 16), Text = "", BackgroundColor3 = C.selected,
+        BorderSizePixel = 0, AutoButtonColor = false, Active = true,
+    }, card)
+    round(track, 7)
+    local fill = make("Frame", {Name = "Fill", Size = UDim2.fromScale(0, 1),
+        BackgroundColor3 = C.accent, BorderSizePixel = 0}, track)
+    round(fill, 7)
+    local thumb = make("Frame", {Name = "Thumb", AnchorPoint = Vector2.new(0.5, 0.5),
+        Size = UDim2.fromOffset(18, 18), BackgroundColor3 = C.text, BorderSizePixel = 0}, track)
+    round(thumb, 9)
+    local value, dragInput
+    local function setValue(nextValue)
+        value = math.clamp(minimum + math.floor((nextValue - minimum) / step + 0.5) * step, minimum, maximum)
+        local fraction = (value - minimum) / (maximum - minimum)
+        fill.Size = UDim2.fromScale(fraction, 1)
+        thumb.Position = UDim2.fromScale(fraction, 0.5)
+        labelText.Text = string.format("%s: %g%s", label, value, suffix or "")
+        changed(value)
+    end
+    local function updateFromPointer(position)
+        local width = track.AbsoluteSize.X
+        if width > 0 then
+            local fraction = math.clamp((position.X - track.AbsolutePosition.X) / width, 0, 1)
+            setValue(minimum + fraction * (maximum - minimum))
+        end
+    end
+    for _, definition in ipairs({{name = "Minus", label = "−", sign = -1, x = -72},
+        {name = "Plus", label = "+", sign = 1, x = -42}}) do
+        local button = make("TextButton", {Name = name .. definition.name,
+            Position = UDim2.new(1, definition.x, 0, y), Size = UDim2.fromOffset(24, 22),
+            Text = definition.label, BackgroundColor3 = C.selected, TextColor3 = C.text,
+            BorderSizePixel = 0, Font = Enum.Font.GothamMedium, TextSize = 14}, card)
+        round(button, 5)
+        local direction = definition.sign
+        connect(button.Activated, function() setValue(value + direction * step) end)
+    end
+    connect(track.InputBegan, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+            updateFromPointer(input.Position)
+        end
+    end)
+    connect(UIS.InputChanged, function(input)
+        if not dragInput then return end
+        if input == dragInput or (dragInput.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseMovement) then updateFromPointer(input.Position) end
+    end)
+    connect(UIS.InputEnded, function(input)
+        if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 then dragInput = nil end
+    end)
+    connect(UIS.WindowFocusReleased, function() dragInput = nil end)
+    setValue(initial)
+end
+resizeModule(botCard, 190)
+resizeModule(aimCard, 270)
+addSlider(botCard, "Reach", "Reach (starting estimate)", 3, 24, TRIGGER_BOT.Range, 0.5, 132, function(value)
+    TRIGGER.Range, TRIGGER_BOT.Range = value, value
+end, " studs")
+addSlider(aimCard, "Smooth", "Smooth (higher = slower)", 0, 100, AIM_ASSIST.Smoothness, 1, 132, function(value)
+    AIM_ASSIST.Smoothness = value
+end)
+addSlider(aimCard, "FOV", "Acquire FOV", 15, 100, AIM_ASSIST.FOV, 1, 183, function(value)
+    AIM_ASSIST.FOV = value
+end, "°")
+local resetTarget = make("TextButton", {Name = "ResetTarget", Position = UDim2.fromOffset(18, 235),
+    Size = UDim2.fromOffset(170, 24), Text = "Reset target", BackgroundColor3 = C.selected,
+    TextColor3 = C.text, BorderSizePixel = 0, Font = Enum.Font.GothamMedium, TextSize = 11}, aimCard)
+round(resetTarget, 6)
+connect(resetTarget.Activated, function()
+    aimLockCharacter, aimLockPlayer, aimBlockedSince = nil, nil, nil
+    aimLastDirection, aimOutputCharacter = nil, nil
+    aimStatus.Text = "Lock reset; close menu to select nearest visible enemy."
+end)
+
 local function updateEmptyState()
     local query = search.Text:match("^%s*(.-)%s*$"):lower()
-    local shown = 0
+    local shown, nextY = 0, 0
     for _, module in ipairs(modules) do
         local matches = (module.category == selected or selected == "Binds")
             and (query == "" or string.find(module.haystack, query, 1, true) ~= nil)
         module.card.Visible = matches
         if matches then
-            module.card.Position = UDim2.fromOffset(0, shown * (MODULE_CARD_HEIGHT + MODULE_GAP))
+            module.card.Position = UDim2.fromOffset(0, nextY)
+            nextY = nextY + module.height + MODULE_GAP
             shown = shown + 1
         end
     end
-    local height = shown * (MODULE_CARD_HEIGHT + MODULE_GAP) - MODULE_GAP
+    local height = nextY - MODULE_GAP
     modulesFrame.CanvasSize = UDim2.fromOffset(0, math.max(height, 0))
     modulesFrame.Visible = shown > 0
     empty.Visible = shown == 0
@@ -1403,4 +1536,4 @@ connect(disposeEvent.Event, dispose)
 connect(gui.Destroying, dispose)
 selectCategory(selected)
 fit(true)
-print("[NetworkDLC Fall Detect v4] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
+print("[NetworkDLC Aim Lock v5] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
