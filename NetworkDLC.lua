@@ -2,8 +2,8 @@
 -- Прыжок ручной; бонус крита и подтверждение урона определяет код оружия игры.
 -- Aim Assist: ближайший видимый противник, плавность и приоритет ручного движения мыши.
 -- F6: крит, F7: триггер, F8: аим. Кнопка Bind на карточке меняет клавишу.
--- Во время движения аим требует ПКМ; без ПКМ камера не уводит направление бега.
--- Крит + триггер: короткая атака только при падении, не более одной за прыжок.
+-- Аим работает и при движении; ручное движение мышью ослабляет доводку.
+-- TriggerBot и TriggerCrit: один импульс только в падении + 35 мс; на земле не атакуют.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
 -- RightShift: открыть/скрыть. Escape / крестик / фон: скрыть.
 -- Повторный запуск удаляет предыдущую копию этого интерфейса.
@@ -23,7 +23,7 @@ if not parent then
 end
 
 local CONFIG = {
-    title = "NetworkDLC", subtitle = "Click GUI", width = 900, height = 620,
+    title = "NetworkDLC", subtitle = "Fall Pulse v3", width = 900, height = 620,
     toggleKey = Enum.KeyCode.RightShift,
     startOpen = true,
 }
@@ -634,14 +634,21 @@ local function getClickInput()
 end
 local function pressClickAttack()
     local input = getClickInput()
-    if not input then
-        return nil, "No Tool and no mouse input API. Use an executor with mouse1click or VirtualInput."
-    end
-    local ok = pcall(input.press)
-    if not ok then
-        return nil, "Mouse input failed (" .. input.name .. ")."
-    end
-    return input
+    if not input then return nil, "Mouse input is unavailable in this environment." end
+    local pressed, pressError = pcall(input.press)
+    -- Always release in the same callback, even if the press threw an error.
+    local released, releaseError = true, nil
+    if input.hold then released, releaseError = pcall(input.release) end
+    if not pressed then return nil, "Mouse press failed: " .. tostring(pressError) end
+    if not released then return nil, "Mouse release failed: " .. tostring(releaseError) end
+    return {name = input.name, hold = false}
+end
+local function pulseTool(tool)
+    local activated, activateError = pcall(function() tool:Activate() end)
+    local released, releaseError = pcall(function() tool:Deactivate() end)
+    if not activated then return false, tostring(activateError) end
+    if not released then return false, tostring(releaseError) end
+    return true
 end
 local function releaseClickAttack(input, reason)
     if input and input.hold then pcall(input.release) end
@@ -664,13 +671,13 @@ local auraCard, auraToggle, auraStatus = createModuleCard("TriggerCrit",
     "triggercrit critical crosshair falling custom weapon lmb click killstreak")
 
 local botCard, botToggle, botStatus = createModuleCard("TriggerBot",
-    "Attacks the crosshair target immediately; also attacks during falling. Tool or custom LMB.",
-    "Range 24 · Cooldown 0.5 s · With TriggerCrit: fall + 35 ms · Short click",
+    "One attack pulse on the crosshair target only while falling after a jump.",
+    "Falling only + 35 ms · Cooldown 0.5 s · Press and release together",
     "triggerbot trigger bot auto attack aim crit critical jump fall custom weapon hotbar lmb click killstreak")
 
 local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
     "Smooth assist toward the nearest visible enemy. Move the mouse to aim freely.",
-    "Nearest in FOV 35° · Smooth · Mouse override · Hold RMB while running",
+    "Nearest in FOV 35° · Smooth · Manual input reduces assist strength",
     "aimbot aim assist camera fov smooth target")
 
 local TRIGGER = {Range = 24, Interval = 0.5, ScanInterval = 0.02, FriendlyFire = false}
@@ -681,7 +688,7 @@ local TRIGGER_BOT = {
 local AIM_ASSIST = {
     FOV = 35, Range = 300, Smoothness = 5, Part = "UpperTorso",
     MaxTurnSpeed = 65, ManualPause = 0.2, MouseThreshold = 1.5,
-    RequireRMBWhileMoving = true,
+    RequireRMBWhileMoving = false,
     FriendlyFire = false, WallCheck = true,
 }
 local AIM_RENDER_NAME = "NetworkDLCAimAssist"
@@ -769,34 +776,23 @@ local function setBotEnabled(enabled)
     refreshStatusHud()
 end
 local function isFallingPhase(humanoid, rootPart)
-    return humanoid:GetState() == Enum.HumanoidStateType.Freefall
-        and humanoid.FloorMaterial == Enum.Material.Air
+    return humanoid.FloorMaterial == Enum.Material.Air
         and rootPart.AssemblyLinearVelocity.Y <= -TRIGGER_BOT.FallSpeed
 end
 local function botStrike(tool, critical, targetName, flatPrefix)
     local now = os.clock()
     botNextAttack = now + TRIGGER_BOT.Interval
-    local click
     if tool then
-        local ok = pcall(function() tool:Activate() end)
-        if ok then
-            botActiveTool = tool
-            botReleaseAt = now + TRIGGER_BOT.Pulse
-        else
-            tool = nil
-        end
-    end
-    if not tool then
-        local clickError
-        click, clickError = pressClickAttack()
-        if not click then
-            botStatus.Text = clickError
-            refreshStatusHud()
+        local ok, attackError = pulseTool(tool)
+        if not ok then
+            botStatus.Text = "Tool pulse failed: " .. attackError
             return
         end
-        if click.hold then
-            botHeldClick = click
-            botReleaseAt = now + TRIGGER_BOT.Pulse
+    else
+        local click, clickError = pressClickAttack()
+        if not click then
+            botStatus.Text = clickError
+            return
         end
     end
     attackReadyAt = now + TRIGGER_BOT.Cooldown
@@ -865,8 +861,6 @@ local function onAimRender(dt)
     local status
     if not canRunModule() then
         status = "Paused."
-    elseif os.clock() < aimManualUntil then
-        status = "Manual aim; move the camera to change target."
     else
         status = "No visible enemy in FOV."
         local character = player.Character
@@ -886,6 +880,7 @@ local function onAimRender(dt)
                 if AIM_ASSIST.Smoothness > 0 then
                     alpha = 1 - math.exp(-AIM_ASSIST.Smoothness * math.min(dt, 0.05))
                 end
+                if os.clock() < aimManualUntil then alpha = alpha * 0.15 end
                 -- Bound rotation per frame so strafing targets cannot jerk the camera.
                 if target.angle > 0.0001 then
                     alpha = math.min(alpha, math.rad(AIM_ASSIST.MaxTurnSpeed) * math.min(dt, 0.05) / target.angle)
@@ -961,7 +956,7 @@ connect(RunService.Heartbeat, function(dt)
     else
         fallingSince = nil
         if auraEnabled then releaseAuraAttack() end
-        if auraEnabled and botEnabled then releaseBotAttack() end
+        if botEnabled then releaseBotAttack() end
     end
     if not auraEnabled then return end
     if botEnabled then
@@ -998,9 +993,7 @@ connect(RunService.Heartbeat, function(dt)
     elseif not clickInputReady then
         auraStatus.Text = "No Tool and no mouse input API. Use an executor with mouse1click or VirtualInput."; return
     end
-    if humanoid:GetState() ~= Enum.HumanoidStateType.Freefall
-        or humanoid.FloorMaterial ~= Enum.Material.Air
-        or rootPart.AssemblyLinearVelocity.Y >= -1 then
+    if not isFallingPhase(humanoid, rootPart) then
         auraStatus.Text = "Waiting for falling phase; critical rules depend on the game."; return
     end
     local hit, reason = crosshairTarget(character, TRIGGER.Range, TRIGGER.FriendlyFire)
@@ -1013,33 +1006,23 @@ connect(RunService.Heartbeat, function(dt)
         return
     end
     if fallAttackSpent or now < attackReadyAt or now < auraNextAttack or auraActiveTool or auraHeldClick then return end
-    auraNextAttack = now + TRIGGER.Interval
+    local ok, attackError
     if tool then
-        local ok = pcall(function() tool:Activate() end)
-        if ok then
-            fallAttackSpent = true
-            attackReadyAt = now + TRIGGER_BOT.Cooldown
-            auraActivationCount = auraActivationCount + 1
-            auraActiveTool = tool
-            auraReleaseAt = now + TRIGGER_BOT.Pulse
-            auraStatus.Text = "Weapon activated on " .. targetName .. "; damage depends on weapon."
-        end
+        ok, attackError = pulseTool(tool)
+    else
+        local click
+        click, attackError = pressClickAttack()
+        ok = click ~= nil
     end
-    if not auraActiveTool then
-        local click, clickError = pressClickAttack()
-        if click then
-            fallAttackSpent = true
-            attackReadyAt = now + TRIGGER_BOT.Cooldown
-            auraActivationCount = auraActivationCount + 1
-            if click.hold then
-                auraHeldClick = click
-                auraReleaseAt = now + TRIGGER_BOT.Pulse
-            end
-            auraStatus.Text = "LMB attack on " .. targetName .. " during fall; damage depends on game."
-        else
-            auraStatus.Text = clickError
-        end
+    if not ok then
+        auraStatus.Text = "Attack failed: " .. tostring(attackError)
+        return
     end
+    auraNextAttack = now + TRIGGER.Interval
+    fallAttackSpent = true
+    attackReadyAt = now + TRIGGER_BOT.Cooldown
+    auraActivationCount = auraActivationCount + 1
+    auraStatus.Text = "Single falling pulse on " .. targetName .. "; damage depends on game."
 end)
 
 connect(RunService.Heartbeat, function(dt)
@@ -1092,9 +1075,9 @@ connect(RunService.Heartbeat, function(dt)
     local busy = botActiveTool ~= nil or botHeldClick ~= nil
     if now < attackReadyAt or now < botNextAttack or busy then return end
     local falling = isFallingPhase(humanoid, rootPart)
-    if auraEnabled then
+    do
         if not falling then
-            botStatus.Text = "Crit mode: waiting for falling phase and weapon readiness."
+            botStatus.Text = "Waiting for downward movement after jump (no ground attacks)."
             return
         end
         if not fallingSince or now - fallingSince < TRIGGER_BOT.FallDelay then
@@ -1339,4 +1322,4 @@ connect(disposeEvent.Event, dispose)
 connect(gui.Destroying, dispose)
 selectCategory(selected)
 fit(true)
-print("[NetworkDLC] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
+print("[NetworkDLC Fall Pulse v3] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
