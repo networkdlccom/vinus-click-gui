@@ -1,6 +1,9 @@
 -- NetworkDLC — GUI, TriggerCrit, TriggerBot и Aim Assist: Tool или LMB-клик для кастомных оружий.
--- TriggerBot прыгает и бьёт в фазе падения для крита; бонус крита и урон определяет код оружия игры.
--- Aim Assist удерживает одну цель; TriggerBot атакует без ожидания прыжка.
+-- Прыжок ручной; бонус крита и подтверждение урона определяет код оружия игры.
+-- Aim Assist: ближайший видимый противник, плавность и приоритет ручного движения мыши.
+-- F6: крит, F7: триггер, F8: аим. Кнопка Bind на карточке меняет клавишу.
+-- Во время движения аим требует ПКМ; без ПКМ камера не уводит направление бега.
+-- Крит + триггер: короткая атака только при падении, не более одной за прыжок.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
 -- RightShift: открыть/скрыть. Escape / крестик / фон: скрыть.
 -- Повторный запуск удаляет предыдущую копию этого интерфейса.
@@ -657,27 +660,28 @@ end
 -- Карточки и состояние модулей.
 local auraCard, auraToggle, auraStatus = createModuleCard("TriggerCrit",
     "Activates the equipped Tool on a crosshair target only while falling; uses LMB click for custom weapons.",
-    "Range 24 · Interval 0.5 s · Team check · Tool or LMB click",
+    "Range 24 · Cooldown 0.5 s · Fall + 35 ms · One click per jump",
     "triggercrit critical crosshair falling custom weapon lmb click killstreak")
 
 local botCard, botToggle, botStatus = createModuleCard("TriggerBot",
     "Attacks the crosshair target immediately; also attacks during falling. Tool or custom LMB.",
-    "Range 24 · Interval 0.18 s · No jump wait · Weapon cooldown still applies",
+    "Range 24 · Cooldown 0.5 s · With TriggerCrit: fall + 35 ms · Short click",
     "triggerbot trigger bot auto attack aim crit critical jump fall custom weapon hotbar lmb click killstreak")
 
 local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
-    "Locks onto one character until lost, dead or out of range. Toggle OFF to release.",
-    "Acquire FOV 18° · Range 300 · Hard lock · Wall check",
+    "Smooth assist toward the nearest visible enemy. Move the mouse to aim freely.",
+    "Nearest in FOV 35° · Smooth · Mouse override · Hold RMB while running",
     "aimbot aim assist camera fov smooth target")
 
-local TRIGGER = {Range = 24, Interval = 0.5, ScanInterval = 0.05, FriendlyFire = false}
+local TRIGGER = {Range = 24, Interval = 0.5, ScanInterval = 0.02, FriendlyFire = false}
 local TRIGGER_BOT = {
     Range = 24, Interval = 0.18, ScanInterval = 0.02, FriendlyFire = false,
-    AutoCrit = false, FallSpeed = 1, JumpRetry = 0.25, JumpTimeout = 1.4,
+    FallSpeed = 1, FallDelay = 0.035, Pulse = 0.025, Cooldown = 0.5,
 }
 local AIM_ASSIST = {
-    FOV = 18, Range = 300, Smoothness = 0, Part = "Head",
-    Lock = true, LostSightGrace = 0.2,
+    FOV = 35, Range = 300, Smoothness = 5, Part = "UpperTorso",
+    MaxTurnSpeed = 65, ManualPause = 0.2, MouseThreshold = 1.5,
+    RequireRMBWhileMoving = true,
     FriendlyFire = false, WallCheck = true,
 }
 local AIM_RENDER_NAME = "NetworkDLCAimAssist"
@@ -687,9 +691,13 @@ local auraActiveTool, auraHeldClick, auraReleaseAt = nil, nil, 0
 local auraActivationCount, auraEquippedName = 0, "none"
 local botEnabled, botElapsed, botNextAttack = false, 0, 0
 local botActiveTool, botHeldClick, botReleaseAt = nil, nil, 0
-local botCritState, botCritStarted, botNextJump = "idle", 0, 0
 local botStrikes, botCritStrikes, botEquippedName = 0, 0, "none"
-local aimLockedCharacter, aimBlockedSince
+local aimManualUntil = 0
+local aimMoveKeys = {}
+local aimRmbHeld = false
+local fallAttackSpent = false
+local fallingSince
+local attackReadyAt = 0
 local aimEnabled = false
 local aimLastStatus = "Disabled"
 
@@ -712,7 +720,7 @@ local function refreshStatusHud()
     end
     if botEnabled then
         active = active + 1
-        lines[#lines + 1] = string.format("TriggerBot | Weapon: %s | Crits: %d / %d", botEquippedName, botCritStrikes, botStrikes)
+        lines[#lines + 1] = string.format("TriggerBot | Weapon: %s | Fall attempts: %d / %d", botEquippedName, botCritStrikes, botStrikes)
         lines[#lines + 1] = botStatus.Text
     end
     if aimEnabled then
@@ -755,7 +763,6 @@ local function setBotEnabled(enabled)
     end
     if not enabled then
         releaseBotAttack()
-        botCritState = "idle"
     end
     paintToggle(botToggle, enabled)
     botStatus.Text = enabled and "Close menu, hold a weapon and aim at a target. Tool or custom LMB." or "Disabled"
@@ -766,23 +773,15 @@ local function isFallingPhase(humanoid, rootPart)
         and humanoid.FloorMaterial == Enum.Material.Air
         and rootPart.AssemblyLinearVelocity.Y <= -TRIGGER_BOT.FallSpeed
 end
-local function isAirborne(humanoid)
-    local state = humanoid:GetState()
-    return state == Enum.HumanoidStateType.Jumping
-        or state == Enum.HumanoidStateType.Freefall
-        or state == Enum.HumanoidStateType.FallingDown
-        or humanoid.FloorMaterial == Enum.Material.Air
-end
 local function botStrike(tool, critical, targetName, flatPrefix)
     local now = os.clock()
     botNextAttack = now + TRIGGER_BOT.Interval
-    botCritState = "idle"
     local click
     if tool then
         local ok = pcall(function() tool:Activate() end)
         if ok then
             botActiveTool = tool
-            botReleaseAt = now + 0.08
+            botReleaseAt = now + TRIGGER_BOT.Pulse
         else
             tool = nil
         end
@@ -797,9 +796,10 @@ local function botStrike(tool, critical, targetName, flatPrefix)
         end
         if click.hold then
             botHeldClick = click
-            botReleaseAt = now + 0.08
+            botReleaseAt = now + TRIGGER_BOT.Pulse
         end
     end
+    attackReadyAt = now + TRIGGER_BOT.Cooldown
     botStrikes = botStrikes + 1
     if critical then
         botCritStrikes = botCritStrikes + 1
@@ -813,7 +813,7 @@ end
 -- Aim Assist: плавное наведение камеры на ближайшую цель в конусе FOV.
 local function setAimEnabled(enabled)
     aimEnabled = enabled
-    aimLockedCharacter, aimBlockedSince = nil, nil
+    aimManualUntil = 0
     paintToggle(aimToggle, enabled)
     aimLastStatus = enabled and "Searching for a target..." or "Disabled"
     aimStatus.Text = aimLastStatus
@@ -828,53 +828,36 @@ local function aimTargetPart(character)
     end
 end
 local function findAimTarget(camera, localCharacter)
-    local origin = camera.CFrame.Position
-    local look = camera.CFrame.LookVector
+    local localRoot = localCharacter:FindFirstChild("HumanoidRootPart")
+    if not localRoot then return nil end
+    local origin, look = camera.CFrame.Position, camera.CFrame.LookVector
     local cosLimit = math.cos(math.rad(AIM_ASSIST.FOV))
-    local best, bestAngle = nil, math.huge
+    local best, bestDistance, bestAngle = nil, math.huge, math.huge
     local candidates = targetCandidates()
-    local now = os.clock()
-    local retained = false
     for _, candidate in ipairs(candidates) do
-        local locked = AIM_ASSIST.Lock and candidate.character == aimLockedCharacter
-        local teammate = candidate.player and isTeammate(candidate.player, AIM_ASSIST.FriendlyFire) or false
+        local teammate = candidate.player and isTeammate(candidate.player, AIM_ASSIST.FriendlyFire)
         if not teammate and not hasForceField(candidate.character, candidate.player) then
             local part = aimTargetPart(candidate.character)
             if part then
                 local offset = part.Position - origin
-                local distance = offset.Magnitude
-                if distance > 0.05 and distance <= AIM_ASSIST.Range then
-                    local dot = look:Dot(offset / distance)
-                    if locked or dot >= cosLimit then
-                        local visible = true
-                        if AIM_ASSIST.WallCheck then
-                            local params = rayParams(candidateExclusions(candidate, candidates, localCharacter, camera))
-                            visible = workspace:Raycast(origin, offset, params) == nil
-                        end
-                        if locked then
-                            if visible then
-                                aimBlockedSince = nil
-                            else
-                                aimBlockedSince = aimBlockedSince or now
-                                retained = now - aimBlockedSince < AIM_ASSIST.LostSightGrace
-                            end
-                        end
-                        if visible then
-                            local angle = math.acos(math.clamp(dot, -1, 1))
-                            local target = {player = candidate.player, character = candidate.character,
+                local distance = (candidate.root.Position - localRoot.Position).Magnitude
+                if offset.Magnitude > 0.05 and distance <= AIM_ASSIST.Range then
+                    local dot = look:Dot(offset.Unit)
+                    if dot >= cosLimit then
+                        local params = rayParams(candidateExclusions(candidate, candidates, localCharacter, camera))
+                        local visible = not AIM_ASSIST.WallCheck or workspace:Raycast(origin, offset, params) == nil
+                        local angle = math.acos(math.clamp(dot, -1, 1))
+                        if visible and (distance < bestDistance - 0.01
+                            or (math.abs(distance - bestDistance) <= 0.01 and angle < bestAngle)) then
+                            bestDistance, bestAngle = distance, angle
+                            best = {player = candidate.player, character = candidate.character,
                                 part = part, angle = angle, distance = distance, display = candidate.display}
-                            if locked then return target end
-                            if angle < bestAngle then bestAngle, best = angle, target end
                         end
                     end
                 end
             end
         end
     end
-    -- Keep identity briefly behind cover, without aiming or firing through it.
-    if retained then return nil end
-    aimLockedCharacter = best and best.character or nil
-    aimBlockedSince = nil
     return best
 end
 local function onAimRender(dt)
@@ -882,14 +865,18 @@ local function onAimRender(dt)
     local status
     if not canRunModule() then
         status = "Paused."
+    elseif os.clock() < aimManualUntil then
+        status = "Manual aim; move the camera to change target."
     else
-        status = aimLockedCharacter and "Lock paused: target not visible." or "No target in FOV."
+        status = "No visible enemy in FOV."
         local character = player.Character
         local humanoid = character and character:FindFirstChildOfClass("Humanoid")
         local camera = workspace.CurrentCamera
         if not humanoid or humanoid.Health <= 0 then
             status = "Waiting for your character..."
-            aimLockedCharacter, aimBlockedSince = nil, nil
+        elseif AIM_ASSIST.RequireRMBWhileMoving and not aimRmbHeld
+            and (next(aimMoveKeys) ~= nil or (humanoid.MoveDirection and humanoid.MoveDirection.Magnitude > 0.05)) then
+            status = "Running: hold RMB to assist; release to keep your movement direction."
         elseif camera then
             local target = findAimTarget(camera, character)
             if target then
@@ -899,8 +886,12 @@ local function onAimRender(dt)
                 if AIM_ASSIST.Smoothness > 0 then
                     alpha = 1 - math.exp(-AIM_ASSIST.Smoothness * math.min(dt, 0.05))
                 end
+                -- Bound rotation per frame so strafing targets cannot jerk the camera.
+                if target.angle > 0.0001 then
+                    alpha = math.min(alpha, math.rad(AIM_ASSIST.MaxTurnSpeed) * math.min(dt, 0.05) / target.angle)
+                end
                 camera.CFrame = cameraCFrame:Lerp(desired, math.clamp(alpha, 0, 1))
-                status = string.format("Lock: %s · %.1f°", target.display or target.player.DisplayName, math.deg(target.angle))
+                status = string.format("Nearest: %s · %.1f studs", target.display or target.player.DisplayName, target.distance)
             end
         end
     end
@@ -917,8 +908,36 @@ connect(stage:GetPropertyChangedSignal("Visible"), refreshStatusHud)
 connect(auraToggle.Activated, function() setAuraEnabled(not auraEnabled) end)
 connect(botToggle.Activated, function() setBotEnabled(not botEnabled) end)
 connect(aimToggle.Activated, function() setAimEnabled(not aimEnabled) end)
-connect(UIS.WindowFocusReleased, function() windowFocused = false; releaseAuraAttack(); releaseBotAttack() end)
+connect(UIS.WindowFocusReleased, function()
+    windowFocused = false
+    aimMoveKeys, aimRmbHeld = {}, false
+    releaseAuraAttack()
+    releaseBotAttack()
+end)
 connect(UIS.WindowFocused, function() windowFocused = true end)
+local function isMovementKey(key)
+    return key == Enum.KeyCode.W or key == Enum.KeyCode.A or key == Enum.KeyCode.S
+        or key == Enum.KeyCode.D or key == Enum.KeyCode.Up or key == Enum.KeyCode.Down
+        or key == Enum.KeyCode.Left or key == Enum.KeyCode.Right
+end
+connect(UIS.InputBegan, function(input, processed)
+    if not processed and not stage.Visible and not UIS:GetFocusedTextBox() then
+        if isMovementKey(input.KeyCode) then aimMoveKeys[input.KeyCode] = true end
+        if input.UserInputType == Enum.UserInputType.MouseButton2 then aimRmbHeld = true end
+    end
+end)
+connect(UIS.InputEnded, function(input)
+    if input.KeyCode then aimMoveKeys[input.KeyCode] = nil end
+    if input.UserInputType == Enum.UserInputType.MouseButton2 then aimRmbHeld = false end
+end)
+connect(UIS.InputChanged, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement and not stage.Visible then
+        local delta = input.Delta
+        if delta and (math.abs(delta.X) + math.abs(delta.Y)) >= AIM_ASSIST.MouseThreshold then
+            aimManualUntil = os.clock() + AIM_ASSIST.ManualPause
+        end
+    end
+end)
 
 connect(RunService.Heartbeat, function(dt)
     local now = os.clock()
@@ -928,10 +947,26 @@ connect(RunService.Heartbeat, function(dt)
     if auraActiveTool and auraActiveTool.Parent ~= player.Character then
         releaseAuraAttack()
     end
+    local fallingCharacter = player.Character
+    local fallingHumanoid = fallingCharacter and fallingCharacter:FindFirstChildOfClass("Humanoid")
+    local fallingRoot = fallingCharacter and fallingCharacter:FindFirstChild("HumanoidRootPart")
+    if not fallingHumanoid or not fallingRoot or fallingHumanoid.FloorMaterial ~= Enum.Material.Air
+        or fallingRoot.AssemblyLinearVelocity.Y > 0 then
+        fallAttackSpent = false
+    end
+    local fallingNow = fallingHumanoid and fallingHumanoid.Health > 0 and fallingRoot
+        and isFallingPhase(fallingHumanoid, fallingRoot)
+    if fallingNow then
+        fallingSince = fallingSince or now
+    else
+        fallingSince = nil
+        if auraEnabled then releaseAuraAttack() end
+        if auraEnabled and botEnabled then releaseBotAttack() end
+    end
     if not auraEnabled then return end
     if botEnabled then
         releaseAuraAttack()
-        auraStatus.Text = "TriggerBot controls attacks; falling attempts are counted there."
+        auraStatus.Text = "Falling-only mode active in TriggerBot. Jump manually; one attempt per fall."
         return
     end
     auraElapsed = auraElapsed + dt
@@ -973,24 +1008,32 @@ connect(RunService.Heartbeat, function(dt)
     local target = hit.target
     local targetName = hit.display or (target and (target.DisplayName or target.Name)) or hit.character.Name
     auraStatus.Text = "Crosshair: " .. targetName .. " · falling"
-    if now < auraNextAttack or auraActiveTool or auraHeldClick then return end
+    if not fallingSince or now - fallingSince < TRIGGER_BOT.FallDelay then
+        auraStatus.Text = "Falling: waiting 35 ms before attack."
+        return
+    end
+    if fallAttackSpent or now < attackReadyAt or now < auraNextAttack or auraActiveTool or auraHeldClick then return end
     auraNextAttack = now + TRIGGER.Interval
     if tool then
         local ok = pcall(function() tool:Activate() end)
         if ok then
+            fallAttackSpent = true
+            attackReadyAt = now + TRIGGER_BOT.Cooldown
             auraActivationCount = auraActivationCount + 1
             auraActiveTool = tool
-            auraReleaseAt = now + 0.08
+            auraReleaseAt = now + TRIGGER_BOT.Pulse
             auraStatus.Text = "Weapon activated on " .. targetName .. "; damage depends on weapon."
         end
     end
     if not auraActiveTool then
         local click, clickError = pressClickAttack()
         if click then
+            fallAttackSpent = true
+            attackReadyAt = now + TRIGGER_BOT.Cooldown
             auraActivationCount = auraActivationCount + 1
             if click.hold then
                 auraHeldClick = click
-                auraReleaseAt = now + 0.08
+                auraReleaseAt = now + TRIGGER_BOT.Pulse
             end
             auraStatus.Text = "LMB attack on " .. targetName .. " during fall; damage depends on game."
         else
@@ -1013,7 +1056,6 @@ connect(RunService.Heartbeat, function(dt)
     botElapsed = 0
     if not canRunModule() then
         releaseBotAttack()
-        botCritState = "idle"
         botStatus.Text = "Paused."
         return
     end
@@ -1021,7 +1063,7 @@ connect(RunService.Heartbeat, function(dt)
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
     local rootPart = character and character:FindFirstChild("HumanoidRootPart")
     if not humanoid or humanoid.Health <= 0 or not rootPart or not rootPart:IsA("BasePart") then
-        releaseBotAttack(); botCritState = "idle"
+        releaseBotAttack()
         botStatus.Text = "Waiting for your character..."; return
     end
     local tool = findEquippedTool(character)
@@ -1037,50 +1079,36 @@ connect(RunService.Heartbeat, function(dt)
             botStatus.Text = "Weapon requires a Handle."; return
         end
     elseif not clickInputReady then
-        releaseBotAttack(); botCritState = "idle"
+        releaseBotAttack()
         botStatus.Text = "No Tool and no mouse input API. Use an executor with mouse1click or VirtualInput."; return
     end
     local hit, reason = crosshairTarget(character, TRIGGER_BOT.Range, TRIGGER_BOT.FriendlyFire)
     if not hit then
-        botCritState = "idle"
         botStatus.Text = reason
         return
     end
     local target = hit.target
     local targetName = hit.display or (target and (target.DisplayName or target.Name)) or hit.character.Name
     local busy = botActiveTool ~= nil or botHeldClick ~= nil
-    if not TRIGGER_BOT.AutoCrit then
-        if now < botNextAttack or busy then return end
-        botStrike(tool, isFallingPhase(humanoid, rootPart), targetName)
-        return
-    end
-    if botCritState == "idle" then
-        if now < botNextAttack or busy then return end
-        if isFallingPhase(humanoid, rootPart) then
-            botStrike(tool, true, targetName)
+    if now < attackReadyAt or now < botNextAttack or busy then return end
+    local falling = isFallingPhase(humanoid, rootPart)
+    if auraEnabled then
+        if not falling then
+            botStatus.Text = "Crit mode: waiting for falling phase and weapon readiness."
             return
         end
-        botCritState = "waiting"
-        botCritStarted = now
-        botNextJump = now + TRIGGER_BOT.JumpRetry
-        if not isAirborne(humanoid) then humanoid.Jump = true end
-        botStatus.Text = "Jumping for crit on " .. targetName .. " — waiting for fall."
-        return
+        if not fallingSince or now - fallingSince < TRIGGER_BOT.FallDelay then
+            botStatus.Text = "Falling: waiting 35 ms before attack."
+            return
+        end
+        if fallAttackSpent then
+            botStatus.Text = "Crit attempted this fall; waiting for next jump."
+            return
+        end
     end
-    if isFallingPhase(humanoid, rootPart) then
-        if busy then return end
-        botStrike(tool, true, targetName)
-        return
-    end
-    if now - botCritStarted >= TRIGGER_BOT.JumpTimeout then
-        botCritState = "idle"
-        botStrike(tool, false, targetName, "No fall detected — flat strike on ")
-        return
-    end
-    if now >= botNextJump then
-        if not isAirborne(humanoid) then humanoid.Jump = true end
-        botNextJump = now + TRIGGER_BOT.JumpRetry
-    end
+    local before = botStrikes
+    botStrike(tool, falling, targetName)
+    if falling and botStrikes > before then fallAttackSpent = true end
 end)
 
 pcall(function() RunService:UnbindFromRenderStep(AIM_RENDER_NAME) end)
@@ -1091,11 +1119,77 @@ setAuraEnabled(false)
 setBotEnabled(false)
 setAimEnabled(false)
 
+local moduleBindings = {}
+local pendingBinding
+local function keyName(key)
+    return key and tostring(key):match("[^.]+$") or "None"
+end
+local function paintBinding(binding)
+    binding.button.Text = pendingBinding == binding and "Key...?" or keyName(binding.key)
+end
+local function addBinding(card, defaultKey, toggle, enabled)
+    local button = make("TextButton", {
+        Name = "Bind", Position = UDim2.new(1, -174, 0, 11),
+        Size = UDim2.fromOffset(66, 28), BackgroundColor3 = C.selected,
+        BorderSizePixel = 0, TextColor3 = C.dim, TextSize = 11,
+        Font = Enum.Font.GothamMedium, AutoButtonColor = false,
+    }, card)
+    round(button, 7)
+    local binding = {key = defaultKey, button = button, toggle = toggle, enabled = enabled}
+    moduleBindings[#moduleBindings + 1] = binding
+    paintBinding(binding)
+    connect(button.Activated, function()
+        local previous = pendingBinding
+        pendingBinding = binding
+        if previous then paintBinding(previous) end
+        paintBinding(binding)
+    end)
+end
+addBinding(auraCard, Enum.KeyCode.F6, setAuraEnabled, function() return auraEnabled end)
+addBinding(botCard, Enum.KeyCode.F7, setBotEnabled, function() return botEnabled end)
+addBinding(aimCard, Enum.KeyCode.F8, setAimEnabled, function() return aimEnabled end)
+local function handleModuleKey(input, processed)
+    if pendingBinding then
+        if input.UserInputType ~= Enum.UserInputType.Keyboard then return true end
+        local key = input.KeyCode
+        local binding = pendingBinding
+        if key == Enum.KeyCode.Escape then
+            pendingBinding = nil
+        elseif key == Enum.KeyCode.Backspace or key == Enum.KeyCode.Delete then
+            binding.key, pendingBinding = nil, nil
+        elseif key == CONFIG.toggleKey or key == Enum.KeyCode.Unknown
+            or key == Enum.KeyCode.W or key == Enum.KeyCode.A or key == Enum.KeyCode.S
+            or key == Enum.KeyCode.D or key == Enum.KeyCode.Space then
+            binding.button.Text = "Reserved"
+            return true
+        else
+            for _, other in ipairs(moduleBindings) do
+                if other ~= binding and other.key == key then
+                    other.key = nil
+                    paintBinding(other)
+                end
+            end
+            binding.key, pendingBinding = key, nil
+        end
+        paintBinding(binding)
+        return true
+    end
+    if processed or UIS:GetFocusedTextBox() or not windowFocused then return false end
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return false end
+    for _, binding in ipairs(moduleBindings) do
+        if binding.key and input.KeyCode == binding.key then
+            binding.toggle(not binding.enabled())
+            return true
+        end
+    end
+    return false
+end
+
 local function updateEmptyState()
     local query = search.Text:match("^%s*(.-)%s*$"):lower()
     local shown = 0
     for _, module in ipairs(modules) do
-        local matches = module.category == selected
+        local matches = (module.category == selected or selected == "Binds")
             and (query == "" or string.find(module.haystack, query, 1, true) ~= nil)
         module.card.Visible = matches
         if matches then
@@ -1211,6 +1305,7 @@ connect(UIS.InputEnded, function(input)
 end)
 connect(UIS.WindowFocusReleased, function() drag = nil end)
 connect(UIS.InputBegan, function(input, processed)
+    if handleModuleKey(input, processed) then return end
     if input.KeyCode == CONFIG.toggleKey then
         local focused = UIS:GetFocusedTextBox()
         if not focused or focused == search then setOpen(not stage.Visible) end
