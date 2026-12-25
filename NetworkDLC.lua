@@ -1,6 +1,6 @@
 -- NetworkDLC — GUI, TriggerCrit, TriggerBot и Aim Assist: Tool или LMB-клик для кастомных оружий.
 -- TriggerBot прыгает и бьёт в фазе падения для крита; бонус крита и урон определяет код оружия игры.
--- Aim Assist плавно доводит камеру до цели в FOV. Серверные зависимости не нужны.
+-- Aim Assist удерживает одну цель; TriggerBot атакует без ожидания прыжка.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
 -- RightShift: открыть/скрыть. Escape / крестик / фон: скрыть.
 -- Повторный запуск удаляет предыдущую копию этого интерфейса.
@@ -267,30 +267,175 @@ end
 -- Общие проверки целей.
 local TARGET_TOLERANCE = 2.4
 local TARGET_SCAN_LENGTH = 300
+local VISUAL_CACHE_INTERVAL = 0.3
+local visualCache, visualCacheAt = {}, nil
+
+local function collectBodyParts(node, out, depth)
+    if depth > 3 then return end
+    for _, child in ipairs(node:GetChildren()) do
+        if child:IsA("BasePart") then out[#out + 1] = child end
+        collectBodyParts(child, out, depth + 1)
+    end
+end
+
+local function sameName(a, b)
+    return type(a) == "string" and type(b) == "string" and a:lower() == b:lower()
+end
+
+-- В Killstreak FFA и похожих играх видимая модель игрока может быть клоном
+-- (не совпадать с Player.Character). Сопоставляем её с игроком по имени.
+local function playerForModelName(model, includeLocal)
+    local modelName = model and model.Name
+    if type(modelName) ~= "string" then return nil end
+    for _, candidate in ipairs(Players:GetPlayers()) do
+        if (includeLocal or candidate ~= player)
+            and (sameName(candidate.Name, modelName) or sameName(candidate.DisplayName, modelName)) then
+            return candidate
+        end
+    end
+end
+
+local function isCharacterModel(model)
+    if not model or not model:IsA("Model") then return false end
+    if model:FindFirstChildOfClass("Humanoid") then return true end
+    local head = model:FindFirstChild("Head")
+    local body = model:FindFirstChild("HumanoidRootPart")
+        or model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
+    return head ~= nil and body ~= nil
+end
+
+local function isOwnCharacterModel(model)
+    if not model then return false end
+    local actual = player.Character
+    if actual and (model == actual or model:IsDescendantOf(actual)) then return true end
+    return sameName(player.Name, model.Name) or sameName(player.DisplayName, model.Name)
+end
 
 local function playerFromHit(instance)
     while instance and instance ~= workspace do
         if instance:IsA("Model") then
             local target = Players:GetPlayerFromCharacter(instance)
-            if target then return target end
+            if target then return target, instance end
+            target = playerForModelName(instance, true)
+            if target then return target, instance end
+            if isCharacterModel(instance) then return nil, instance end
         end
         instance = instance.Parent
     end
 end
 
 local function isTeammate(target, friendlyFire)
-    return not friendlyFire and not player.Neutral and not target.Neutral
-        and player.Team ~= nil and player.Team == target.Team
+    if friendlyFire or player.Neutral or target.Neutral then return false end
+    if player.Team == nil or target.Team == nil or player.Team ~= target.Team then return false end
+    -- FFA-игры иногда сажают всех в одну Team: считаем однокомандниками только при наличии другой команды.
+    for _, other in ipairs(Players:GetPlayers()) do
+        if other.Team ~= nil and other.Team ~= player.Team then return true end
+    end
+    return false
 end
 
-local function validTargetCharacter(target)
-    local character = target.Character
-    if not character or not character:IsDescendantOf(workspace) then return end
-    local humanoid = character:FindFirstChildOfClass("Humanoid")
-    local root = character:FindFirstChild("HumanoidRootPart")
-    if humanoid and humanoid.Health > 0 and root and root:IsA("BasePart") then
-        return character, humanoid, root
+local function validTargetModel(model)
+    if not model or not model:IsA("Model") or not model:IsDescendantOf(workspace) then return end
+    if not isCharacterModel(model) then return end
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.Health <= 0 then return end
+    local root = model:FindFirstChild("HumanoidRootPart")
+    if root and not root:IsA("BasePart") then root = nil end
+    if not root then
+        local parts = {}
+        collectBodyParts(model, parts, 0)
+        if #parts == 0 then return end
+        root = parts[1]
     end
+    return model, humanoid, root
+end
+
+local function hasForceField(model, target)
+    if model and model:FindFirstChildOfClass("ForceField") then return true end
+    local actual = target and target.Character
+    return actual ~= nil and actual ~= model and actual:FindFirstChildOfClass("ForceField") ~= nil
+end
+
+-- Кэш видимых моделей игроков (клонов) в workspace: обновляем 3-4 раза в секунду.
+local function collectVisualModels()
+    local now = os.clock()
+    if visualCacheAt and now >= visualCacheAt and now - visualCacheAt < VISUAL_CACHE_INTERVAL then
+        return visualCache
+    end
+    visualCacheAt = now
+    local lookup = {}
+    for _, candidate in ipairs(Players:GetPlayers()) do
+        if candidate ~= player and type(candidate.Name) == "string" then
+            lookup[candidate.Name:lower()] = candidate
+        end
+    end
+    local ownCharacter = player.Character
+    local found = {}
+    local function visit(node, depth)
+        if depth > 4 then return end
+        for _, child in ipairs(node:GetChildren()) do
+            if child:IsA("Model") then
+                if child ~= ownCharacter and not isOwnCharacterModel(child) then
+                    local owner = lookup[tostring(child.Name):lower()]
+                    if owner then
+                        found[#found + 1] = { player = owner, model = child }
+                    elseif isCharacterModel(child) then
+                        found[#found + 1] = { player = nil, model = child }
+                    else
+                        visit(child, depth + 1)
+                    end
+                end
+            elseif child:IsA("Folder") or child:IsA("Actor") then
+                visit(child, depth + 1)
+            end
+        end
+    end
+    visit(workspace, 0)
+    visualCache = found
+    return found
+end
+
+-- Все доступные модели-цели: Player.Character, клоны игроков и любые персонажи/боты с Humanoid.
+local function targetCandidates()
+    local list, seen = {}, {}
+    local function add(target, model)
+        if not model or seen[model] or target == player or isOwnCharacterModel(model) then return end
+        local character, humanoid, root = validTargetModel(model)
+        if not character then return end
+        seen[model] = true
+        local display = target and ((type(target.DisplayName) == "string" and target.DisplayName ~= "" and target.DisplayName)
+            or target.Name) or character.Name
+        list[#list + 1] = {
+            player = target, character = character, humanoid = humanoid, root = root,
+            display = display,
+        }
+    end
+    for _, candidate in ipairs(Players:GetPlayers()) do
+        add(candidate, candidate.Character)
+    end
+    for _, visual in ipairs(collectVisualModels()) do
+        add(visual.player, visual.model)
+    end
+    return list
+end
+
+local function candidateExclusions(candidate, candidates, localCharacter, camera)
+    local list = {localCharacter, camera}
+    local seen = {[localCharacter] = true, [camera] = true}
+    local function add(instance)
+        if instance and not seen[instance] then
+            seen[instance] = true
+            list[#list + 1] = instance
+        end
+    end
+    add(candidate.character)
+    if candidate.player then add(candidate.player.Character) end
+    for _, other in ipairs(candidates) do
+        if candidate.player and other ~= candidate and other.player == candidate.player then
+            add(other.character)
+        end
+    end
+    return list
 end
 
 local function describeHit(instance)
@@ -315,14 +460,6 @@ local function rayParams(excluded)
     return params
 end
 
-local function collectBodyParts(node, out, depth)
-    if depth > 3 then return end
-    for _, child in ipairs(node:GetChildren()) do
-        if child:IsA("BasePart") then out[#out + 1] = child end
-        collectBodyParts(child, out, depth + 1)
-    end
-end
-
 local function crosshairTarget(localCharacter, maxRange, friendlyFire)
     local camera = workspace.CurrentCamera
     if not camera then return nil, "No camera." end
@@ -338,57 +475,65 @@ local function crosshairTarget(localCharacter, maxRange, friendlyFire)
 
     -- Вьюмодель первого лица часто лежит под CurrentCamera: исключаем её из лучей.
     local result = workspace:Raycast(origin, look * TARGET_SCAN_LENGTH, rayParams({localCharacter, camera}))
-    local target = result and playerFromHit(result.Instance) or nil
-    if target == player then
+    local target, targetModel = nil, nil
+    if result then target, targetModel = playerFromHit(result.Instance) end
+    if target == player or (targetModel and isOwnCharacterModel(targetModel)) then
         return nil, "Crosshair is on your own character."
     end
-    if target then
-        if isTeammate(target, friendlyFire) then
+    if targetModel then
+        local display = target and ((type(target.DisplayName) == "string" and target.DisplayName ~= "" and target.DisplayName)
+            or target.Name) or targetModel.Name
+        if target and isTeammate(target, friendlyFire) then
             local team = target.Team and tostring(target.Team.Name or target.Team) or "?"
             return nil, "Teammate under crosshair. Team: " .. team
         end
-        local targetCharacter, targetHumanoid, targetRoot = validTargetCharacter(target)
+        local targetCharacter, targetHumanoid, targetRoot = validTargetModel(targetModel)
         if not targetCharacter then return nil, "Target is not available." end
-        if targetCharacter:FindFirstChildOfClass("ForceField") then
+        if hasForceField(targetCharacter, target) then
             return nil, "Target has spawn protection."
         end
         if (result.Position - localRoot.Position).Magnitude > maxRange then
             return nil, "Crosshair target is out of range."
         end
-        local obstruction = workspace:Raycast(attackOrigin, result.Position - attackOrigin,
-            rayParams({localCharacter, targetCharacter, camera}))
+        local excluded, seen = {localCharacter, camera, targetCharacter}, {}
+        for _, item in ipairs(excluded) do seen[item] = true end
+        local actual = target and target.Character
+        if actual and not seen[actual] then
+            seen[actual] = true
+            excluded[#excluded + 1] = actual
+        end
+        local obstruction = workspace:Raycast(attackOrigin, result.Position - attackOrigin, rayParams(excluded))
         if obstruction then
             return nil, "Target is blocked by an obstacle: " .. describeHit(obstruction.Instance) .. "."
         end
-        return { result = result, target = target, character = targetCharacter,
+        return { result = result, target = target, display = display, character = targetCharacter,
             humanoid = targetHumanoid, root = targetRoot, position = result.Position, mode = "ray" }
     end
 
-    -- Резервный поиск: луч центра не попал в Player (кастомные хитбоксы, вьюмодель,
-    -- NPC/декор перед игроком). Ищем живого врага в узком цилиндре вокруг прицела.
+    -- Резервный поиск: луч центра не попал в персонажа (кастомные хитбоксы, клоны-модели,
+    -- боты без Player, декор перед целью). Ищем живого врага в узком цилиндре вокруг прицела.
+    local candidates = targetCandidates()
     local best, bestPerp, blockedDesc = nil, math.huge, nil
-    for _, candidate in ipairs(Players:GetPlayers()) do
-        if candidate ~= player and not isTeammate(candidate, friendlyFire) then
-            local character, humanoid, root = validTargetCharacter(candidate)
-            if character and not character:FindFirstChildOfClass("ForceField") then
-                local parts = {}
-                collectBodyParts(character, parts, 0)
-                for _, part in ipairs(parts) do
-                    local offset = part.Position - origin
-                    local along = offset:Dot(look)
-                    if along > 0.5 and along <= maxRange then
-                        local perp = (offset - look * along).Magnitude
-                        if perp <= TARGET_TOLERANCE and perp < bestPerp then
-                            local obstruction = workspace:Raycast(origin, offset,
-                                rayParams({localCharacter, character, camera}))
-                            if obstruction then
-                                blockedDesc = blockedDesc or describeHit(obstruction.Instance)
-                            else
-                                bestPerp = perp
-                                best = { target = candidate, character = character,
-                                    humanoid = humanoid, root = root, position = part.Position,
-                                    mode = "scan" }
-                            end
+    for _, candidate in ipairs(candidates) do
+        local teammate = candidate.player and isTeammate(candidate.player, friendlyFire) or false
+        if not teammate and not hasForceField(candidate.character, candidate.player) then
+            local excluded = candidateExclusions(candidate, candidates, localCharacter, camera)
+            local parts = {}
+            collectBodyParts(candidate.character, parts, 0)
+            for _, part in ipairs(parts) do
+                local offset = part.Position - origin
+                local along = offset:Dot(look)
+                if along > 0.5 and along <= maxRange then
+                    local perp = (offset - look * along).Magnitude
+                    if perp <= TARGET_TOLERANCE and perp < bestPerp then
+                        local obstruction = workspace:Raycast(origin, offset, rayParams(excluded))
+                        if obstruction then
+                            blockedDesc = blockedDesc or describeHit(obstruction.Instance)
+                        else
+                            bestPerp = perp
+                            best = { target = candidate.player, display = candidate.display,
+                                character = candidate.character, humanoid = candidate.humanoid,
+                                root = candidate.root, position = part.Position, mode = "scan" }
                         end
                     end
                 end
@@ -516,22 +661,23 @@ local auraCard, auraToggle, auraStatus = createModuleCard("TriggerCrit",
     "triggercrit critical crosshair falling custom weapon lmb click killstreak")
 
 local botCard, botToggle, botStatus = createModuleCard("TriggerBot",
-    "Auto-attacks the crosshair target; jumps and strikes during fall for crits. Works with Tools and custom LMB weapons.",
-    "Range 24 · Interval 0.45 s · Auto-crit: jump → fall → strike · Tool or LMB click",
+    "Attacks the crosshair target immediately; also attacks during falling. Tool or custom LMB.",
+    "Range 24 · Interval 0.18 s · No jump wait · Weapon cooldown still applies",
     "triggerbot trigger bot auto attack aim crit critical jump fall custom weapon hotbar lmb click killstreak")
 
 local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
-    "Smoothly pulls the camera toward the nearest enemy inside the FOV cone.",
-    "FOV 18° · Range 300 · Smoothness 12 · Wall check",
+    "Locks onto one character until lost, dead or out of range. Toggle OFF to release.",
+    "Acquire FOV 18° · Range 300 · Hard lock · Wall check",
     "aimbot aim assist camera fov smooth target")
 
 local TRIGGER = {Range = 24, Interval = 0.5, ScanInterval = 0.05, FriendlyFire = false}
 local TRIGGER_BOT = {
-    Range = 24, Interval = 0.45, ScanInterval = 0.05, FriendlyFire = false,
-    AutoCrit = true, FallSpeed = 1, JumpRetry = 0.25, JumpTimeout = 1.4,
+    Range = 24, Interval = 0.18, ScanInterval = 0.02, FriendlyFire = false,
+    AutoCrit = false, FallSpeed = 1, JumpRetry = 0.25, JumpTimeout = 1.4,
 }
 local AIM_ASSIST = {
-    FOV = 18, Range = 300, Smoothness = 12, Part = "Head",
+    FOV = 18, Range = 300, Smoothness = 0, Part = "Head",
+    Lock = true, LostSightGrace = 0.2,
     FriendlyFire = false, WallCheck = true,
 }
 local AIM_RENDER_NAME = "NetworkDLCAimAssist"
@@ -543,6 +689,7 @@ local botEnabled, botElapsed, botNextAttack = false, 0, 0
 local botActiveTool, botHeldClick, botReleaseAt = nil, nil, 0
 local botCritState, botCritStarted, botNextJump = "idle", 0, 0
 local botStrikes, botCritStrikes, botEquippedName = 0, 0, "none"
+local aimLockedCharacter, aimBlockedSince
 local aimEnabled = false
 local aimLastStatus = "Disabled"
 
@@ -602,6 +749,10 @@ local function releaseBotAttack()
 end
 local function setBotEnabled(enabled)
     botEnabled = enabled
+    if enabled then
+        releaseAuraAttack()
+        botNextAttack, botElapsed = 0, 0
+    end
     if not enabled then
         releaseBotAttack()
         botCritState = "idle"
@@ -652,7 +803,7 @@ local function botStrike(tool, critical, targetName, flatPrefix)
     botStrikes = botStrikes + 1
     if critical then
         botCritStrikes = botCritStrikes + 1
-        botStatus.Text = "Critical strike on " .. targetName .. " during fall."
+        botStatus.Text = "Attack during fall on " .. targetName .. "; critical damage depends on game."
     else
         botStatus.Text = (flatPrefix or "Strike on ") .. targetName .. "."
     end
@@ -662,6 +813,7 @@ end
 -- Aim Assist: плавное наведение камеры на ближайшую цель в конусе FOV.
 local function setAimEnabled(enabled)
     aimEnabled = enabled
+    aimLockedCharacter, aimBlockedSince = nil, nil
     paintToggle(aimToggle, enabled)
     aimLastStatus = enabled and "Searching for a target..." or "Disabled"
     aimStatus.Text = aimLastStatus
@@ -679,39 +831,50 @@ local function findAimTarget(camera, localCharacter)
     local origin = camera.CFrame.Position
     local look = camera.CFrame.LookVector
     local cosLimit = math.cos(math.rad(AIM_ASSIST.FOV))
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
     local best, bestAngle = nil, math.huge
-    for _, target in ipairs(Players:GetPlayers()) do
-        if target ~= player and not isTeammate(target, AIM_ASSIST.FriendlyFire) then
-            local targetCharacter = validTargetCharacter(target)
-            if targetCharacter and not targetCharacter:FindFirstChildOfClass("ForceField") then
-                local part = aimTargetPart(targetCharacter)
-                if part then
-                    local offset = part.Position - origin
-                    local distance = offset.Magnitude
-                    if distance > 0.05 and distance <= AIM_ASSIST.Range then
-                        local dot = look:Dot(offset / distance)
-                        if dot >= cosLimit then
-                            local visible = true
-                            if AIM_ASSIST.WallCheck then
-                                params.FilterDescendantsInstances = {localCharacter, targetCharacter, camera}
-                                local hit = workspace:Raycast(origin, offset, params)
-                                visible = hit == nil
-                            end
+    local candidates = targetCandidates()
+    local now = os.clock()
+    local retained = false
+    for _, candidate in ipairs(candidates) do
+        local locked = AIM_ASSIST.Lock and candidate.character == aimLockedCharacter
+        local teammate = candidate.player and isTeammate(candidate.player, AIM_ASSIST.FriendlyFire) or false
+        if not teammate and not hasForceField(candidate.character, candidate.player) then
+            local part = aimTargetPart(candidate.character)
+            if part then
+                local offset = part.Position - origin
+                local distance = offset.Magnitude
+                if distance > 0.05 and distance <= AIM_ASSIST.Range then
+                    local dot = look:Dot(offset / distance)
+                    if locked or dot >= cosLimit then
+                        local visible = true
+                        if AIM_ASSIST.WallCheck then
+                            local params = rayParams(candidateExclusions(candidate, candidates, localCharacter, camera))
+                            visible = workspace:Raycast(origin, offset, params) == nil
+                        end
+                        if locked then
                             if visible then
-                                local angle = math.acos(math.clamp(dot, -1, 1))
-                                if angle < bestAngle then
-                                    bestAngle = angle
-                                    best = { player = target, part = part, angle = angle, distance = distance }
-                                end
+                                aimBlockedSince = nil
+                            else
+                                aimBlockedSince = aimBlockedSince or now
+                                retained = now - aimBlockedSince < AIM_ASSIST.LostSightGrace
                             end
+                        end
+                        if visible then
+                            local angle = math.acos(math.clamp(dot, -1, 1))
+                            local target = {player = candidate.player, character = candidate.character,
+                                part = part, angle = angle, distance = distance, display = candidate.display}
+                            if locked then return target end
+                            if angle < bestAngle then bestAngle, best = angle, target end
                         end
                     end
                 end
             end
         end
     end
+    -- Keep identity briefly behind cover, without aiming or firing through it.
+    if retained then return nil end
+    aimLockedCharacter = best and best.character or nil
+    aimBlockedSince = nil
     return best
 end
 local function onAimRender(dt)
@@ -720,12 +883,13 @@ local function onAimRender(dt)
     if not canRunModule() then
         status = "Paused."
     else
-        status = "No target in FOV."
+        status = aimLockedCharacter and "Lock paused: target not visible." or "No target in FOV."
         local character = player.Character
         local humanoid = character and character:FindFirstChildOfClass("Humanoid")
         local camera = workspace.CurrentCamera
         if not humanoid or humanoid.Health <= 0 then
             status = "Waiting for your character..."
+            aimLockedCharacter, aimBlockedSince = nil, nil
         elseif camera then
             local target = findAimTarget(camera, character)
             if target then
@@ -736,7 +900,7 @@ local function onAimRender(dt)
                     alpha = 1 - math.exp(-AIM_ASSIST.Smoothness * math.min(dt, 0.05))
                 end
                 camera.CFrame = cameraCFrame:Lerp(desired, math.clamp(alpha, 0, 1))
-                status = string.format("Target: %s · %.1f°", target.player.DisplayName, math.deg(target.angle))
+                status = string.format("Lock: %s · %.1f°", target.display or target.player.DisplayName, math.deg(target.angle))
             end
         end
     end
@@ -765,11 +929,17 @@ connect(RunService.Heartbeat, function(dt)
         releaseAuraAttack()
     end
     if not auraEnabled then return end
+    if botEnabled then
+        releaseAuraAttack()
+        auraStatus.Text = "TriggerBot controls attacks; falling attempts are counted there."
+        return
+    end
     auraElapsed = auraElapsed + dt
     if auraElapsed < TRIGGER.ScanInterval then return end
     auraElapsed = 0
     if not canRunModule() then
         releaseAuraAttack()
+        auraStatus.Text = "Paused."
         return
     end
     local character = player.Character
@@ -801,7 +971,8 @@ connect(RunService.Heartbeat, function(dt)
     local hit, reason = crosshairTarget(character, TRIGGER.Range, TRIGGER.FriendlyFire)
     if not hit then auraStatus.Text = reason; return end
     local target = hit.target
-    auraStatus.Text = "Crosshair: " .. target.DisplayName .. " · falling"
+    local targetName = hit.display or (target and (target.DisplayName or target.Name)) or hit.character.Name
+    auraStatus.Text = "Crosshair: " .. targetName .. " · falling"
     if now < auraNextAttack or auraActiveTool or auraHeldClick then return end
     auraNextAttack = now + TRIGGER.Interval
     if tool then
@@ -810,7 +981,7 @@ connect(RunService.Heartbeat, function(dt)
             auraActivationCount = auraActivationCount + 1
             auraActiveTool = tool
             auraReleaseAt = now + 0.08
-            auraStatus.Text = "Weapon activated on " .. target.DisplayName .. "; damage depends on weapon."
+            auraStatus.Text = "Weapon activated on " .. targetName .. "; damage depends on weapon."
         end
     end
     if not auraActiveTool then
@@ -821,7 +992,7 @@ connect(RunService.Heartbeat, function(dt)
                 auraHeldClick = click
                 auraReleaseAt = now + 0.08
             end
-            auraStatus.Text = "LMB attack on " .. target.DisplayName .. " during fall; damage depends on game."
+            auraStatus.Text = "LMB attack on " .. targetName .. " during fall; damage depends on game."
         else
             auraStatus.Text = clickError
         end
@@ -843,6 +1014,7 @@ connect(RunService.Heartbeat, function(dt)
     if not canRunModule() then
         releaseBotAttack()
         botCritState = "idle"
+        botStatus.Text = "Paused."
         return
     end
     local character = player.Character
@@ -875,33 +1047,34 @@ connect(RunService.Heartbeat, function(dt)
         return
     end
     local target = hit.target
+    local targetName = hit.display or (target and (target.DisplayName or target.Name)) or hit.character.Name
     local busy = botActiveTool ~= nil or botHeldClick ~= nil
     if not TRIGGER_BOT.AutoCrit then
         if now < botNextAttack or busy then return end
-        botStrike(tool, false, target.DisplayName)
+        botStrike(tool, isFallingPhase(humanoid, rootPart), targetName)
         return
     end
     if botCritState == "idle" then
         if now < botNextAttack or busy then return end
         if isFallingPhase(humanoid, rootPart) then
-            botStrike(tool, true, target.DisplayName)
+            botStrike(tool, true, targetName)
             return
         end
         botCritState = "waiting"
         botCritStarted = now
         botNextJump = now + TRIGGER_BOT.JumpRetry
         if not isAirborne(humanoid) then humanoid.Jump = true end
-        botStatus.Text = "Jumping for crit on " .. target.DisplayName .. " — waiting for fall."
+        botStatus.Text = "Jumping for crit on " .. targetName .. " — waiting for fall."
         return
     end
     if isFallingPhase(humanoid, rootPart) then
         if busy then return end
-        botStrike(tool, true, target.DisplayName)
+        botStrike(tool, true, targetName)
         return
     end
     if now - botCritStarted >= TRIGGER_BOT.JumpTimeout then
         botCritState = "idle"
-        botStrike(tool, false, target.DisplayName, "No fall detected — flat strike on ")
+        botStrike(tool, false, targetName, "No fall detected — flat strike on ")
         return
     end
     if now >= botNextJump then
