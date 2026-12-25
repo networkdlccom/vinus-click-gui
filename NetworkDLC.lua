@@ -2,8 +2,8 @@
 -- Прыжок ручной; бонус крита и подтверждение урона определяет код оружия игры.
 -- Aim Assist: удержание выбранного персонажа, ползунки Smooth и FOV.
 -- F6: крит, F7: триггер, F8: аим. Кнопка Bind на карточке меняет клавишу.
--- Reset target сбрасывает цель. Во время движения камера отдаётся игре, lock сохраняется.
--- После остановки наведение возобновляется. Reach ограничивает дальность атаки.
+-- W to target: W ведёт к залоченной цели через Humanoid:Move, у цели останавливает.
+-- A/D — стрейф относительно цели; S и отпускание W возвращают ручное управление.
 -- TriggerBot и TriggerCrit: один импульс только в падении + 35 мс; на земле не атакуют.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
 -- RightShift: открыть/скрыть. Escape / крестик / фон: скрыть.
@@ -24,7 +24,7 @@ if not parent then
 end
 
 local CONFIG = {
-    title = "NetworkDLC", subtitle = "Movement Safe v6", width = 900, height = 620,
+    title = "NetworkDLC", subtitle = "Target Move v7", width = 900, height = 620,
     toggleKey = Enum.KeyCode.RightShift,
     startOpen = true,
 }
@@ -691,8 +691,8 @@ local botCard, botToggle, botStatus = createModuleCard("TriggerBot",
     "triggerbot trigger bot auto attack aim crit critical jump fall custom weapon hotbar lmb click killstreak")
 
 local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
-    "Keeps target lock; pauses camera steering while moving so the game controls walking.",
-    "WASD / stick: pause steering · Stop: resume lock · Smooth / FOV below",
+    "Lock and smooth camera. With W-to-target enabled, W approaches the locked character.",
+    "Hold W: approach lock · Close: stop · A/D: strafe · S: manual movement",
     "aimbot aim assist camera fov smooth target")
 
 local TRIGGER = {Range = 8, Interval = 0.5, ScanInterval = 0.02, FriendlyFire = false}
@@ -705,9 +705,11 @@ local AIM_ASSIST = {
     LostSightGrace = 0.2,
     MaxTurnSpeed = 360, ManualPause = 0.2, MouseThreshold = 1.5,
     PauseWhileMoving = true, MovementResumeDelay = 0.15,
+    TargetMove = true, StopDistance = 2.5,
     FriendlyFire = false, WallCheck = true,
 }
 local AIM_RENDER_NAME = "NetworkDLCAimAssist"
+local MOVE_RENDER_NAME = "NetworkDLCTargetMove"
 
 local auraEnabled, auraElapsed, auraNextAttack = false, 0, 0
 local auraActiveTool, auraHeldClick, auraReleaseAt = nil, nil, 0
@@ -717,6 +719,10 @@ local botActiveTool, botHeldClick, botReleaseAt = nil, nil, 0
 local botStrikes, botCritStrikes, botEquippedName = 0, 0, "none"
 local aimLockCharacter, aimLockPlayer, aimBlockedSince
 local aimLastDirection, aimOutputCharacter
+local aimVisibleTarget
+local drivenHumanoid
+local releaseTargetMovement
+local targetMoveStatus = "Target move: hold W with Aim Assist enabled."
 local aimResumeAt = 0
 local aimManualUntil = 0
 local aimMoveKeys = {}
@@ -754,6 +760,7 @@ local function refreshStatusHud()
     if aimEnabled then
         active = active + 1
         lines[#lines + 1] = "AimAssist | " .. aimStatus.Text
+        if AIM_ASSIST.TargetMove then lines[#lines + 1] = targetMoveStatus end
     end
     if active > 0 then lines[#lines + 1] = motionText end
     statusHud.Visible = alive and not stage.Visible and active > 0
@@ -908,6 +915,7 @@ end
 -- Aim Assist: плавное наведение камеры на ближайшую цель в конусе FOV.
 local function setAimEnabled(enabled)
     aimEnabled = enabled
+    if not enabled and releaseTargetMovement then releaseTargetMovement() end
     aimManualUntil, aimResumeAt = 0, 0
     aimLockCharacter, aimLockPlayer, aimBlockedSince = nil, nil, nil
     aimLastDirection, aimOutputCharacter = nil, nil
@@ -980,6 +988,17 @@ local function findAimTarget(camera, localCharacter)
     aimBlockedSince = nil
     return best
 end
+local function targetKeyDown(code)
+    if aimMoveKeys[code] then return true end
+    local ok, held = pcall(function() return UIS:IsKeyDown(code) end)
+    return ok and held == true
+end
+local function targetMoveRequested()
+    if not AIM_ASSIST.TargetMove or not targetKeyDown(Enum.KeyCode.W) or targetKeyDown(Enum.KeyCode.S) then return false end
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    return root ~= nil and not root.Anchored
+end
 local function aimMovementActive(humanoid)
     if next(aimMoveKeys) ~= nil then return true end
     local moveDirection = humanoid.MoveDirection
@@ -994,6 +1013,7 @@ local function aimMovementActive(humanoid)
     return false
 end
 local function onAimRender(dt)
+    aimVisibleTarget = nil
     if not aimEnabled then return end
     local status
     if not canRunModule() then
@@ -1006,16 +1026,17 @@ local function onAimRender(dt)
         local camera = workspace.CurrentCamera
         if not humanoid or humanoid.Health <= 0 then
             status = "Waiting for your character..."
-        elseif AIM_ASSIST.PauseWhileMoving and aimMovementActive(humanoid) then
+        elseif AIM_ASSIST.PauseWhileMoving and not targetMoveRequested() and aimMovementActive(humanoid) then
             aimResumeAt = os.clock() + AIM_ASSIST.MovementResumeDelay
             aimLastDirection, aimOutputCharacter = nil, nil
             status = "Movement: camera steering paused; target lock retained."
-        elseif os.clock() < aimResumeAt then
+        elseif not targetMoveRequested() and os.clock() < aimResumeAt then
             aimLastDirection, aimOutputCharacter = nil, nil
             status = "Movement stopped; smoothly resuming lock..."
         elseif camera then
             local target = findAimTarget(camera, character)
             if target then
+                aimVisibleTarget = target
                 local position = camera.CFrame.Position
                 local base = camera.CFrame
                 if aimLastDirection and aimOutputCharacter == target.character then
@@ -1044,6 +1065,62 @@ local function onAimRender(dt)
     end
 end
 
+releaseTargetMovement = function()
+    local humanoid = drivenHumanoid
+    drivenHumanoid = nil
+    if humanoid and humanoid.Parent then pcall(function() humanoid:Move(Vector3.new(0, 0, 0), false) end) end
+end
+local function setTargetMoveStatus(status)
+    if status ~= targetMoveStatus then targetMoveStatus = status; refreshStatusHud() end
+end
+local function onTargetMoveRender()
+    if not aimEnabled or not AIM_ASSIST.TargetMove or not canRunModule() then
+        releaseTargetMovement()
+        return
+    end
+    if not targetKeyDown(Enum.KeyCode.W) or targetKeyDown(Enum.KeyCode.S) then
+        releaseTargetMovement()
+        setTargetMoveStatus("Target move: hold W; S keeps manual movement.")
+        return
+    end
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not humanoid or humanoid.Health <= 0 or not root then releaseTargetMovement(); return end
+    if root.Anchored then
+        releaseTargetMovement()
+        setTargetMoveStatus("Target move unavailable: anchored/custom character controller.")
+        return
+    end
+    local target = aimVisibleTarget
+    if not target or not target.character:IsDescendantOf(workspace) then
+        releaseTargetMovement()
+        setTargetMoveStatus("Target move: waiting for a visible locked target.")
+        return
+    end
+    local targetRoot = target.character:FindFirstChild("HumanoidRootPart") or target.part
+    local difference = targetRoot.Position - root.Position
+    local flat = Vector3.new(difference.X, 0, difference.Z)
+    local distance = flat.Magnitude
+    local forward = distance > 0.05 and flat / distance or Vector3.new(0, 0, 0)
+    local forwardScale = math.clamp((distance - AIM_ASSIST.StopDistance) / 1.5, 0, 1)
+    local right = Vector3.new(-forward.Z, 0, forward.X)
+    local strafe = (targetKeyDown(Enum.KeyCode.D) and 1 or 0) - (targetKeyDown(Enum.KeyCode.A) and 1 or 0)
+    local direction = forward * forwardScale + right * strafe
+    if direction.Magnitude > 1 then direction = direction.Unit end
+    if drivenHumanoid and drivenHumanoid ~= humanoid then releaseTargetMovement() end
+    local ok, movementError = pcall(function() humanoid:Move(direction, false) end)
+    if not ok then
+        releaseTargetMovement()
+        setTargetMoveStatus("Target move failed: " .. tostring(movementError))
+        return
+    end
+    drivenHumanoid = humanoid
+    setTargetMoveStatus(distance <= AIM_ASSIST.StopDistance
+        and "Target move: close contact; W holds position, A/D strafe."
+        or string.format("Target move: approaching lock | %.1f studs", distance))
+end
+
 connect(auraStatus:GetPropertyChangedSignal("Text"), refreshStatusHud)
 connect(botStatus:GetPropertyChangedSignal("Text"), refreshStatusHud)
 connect(aimStatus:GetPropertyChangedSignal("Text"), refreshStatusHud)
@@ -1054,6 +1131,7 @@ connect(aimToggle.Activated, function() setAimEnabled(not aimEnabled) end)
 connect(UIS.WindowFocusReleased, function()
     windowFocused = false
     aimMoveKeys, aimRmbHeld = {}, false
+    releaseTargetMovement()
     releaseAuraAttack()
     releaseBotAttack()
 end)
@@ -1074,6 +1152,7 @@ connect(UIS.InputBegan, function(input, processed)
 end)
 connect(UIS.InputEnded, function(input)
     if input.KeyCode then aimMoveKeys[input.KeyCode] = nil end
+    if input.KeyCode == Enum.KeyCode.W then releaseTargetMovement() end
     if input.UserInputType == Enum.UserInputType.MouseButton2 then aimRmbHeld = false end
 end)
 connect(UIS.InputChanged, function(input)
@@ -1245,6 +1324,8 @@ end)
 
 pcall(function() RunService:UnbindFromRenderStep(AIM_RENDER_NAME) end)
 RunService:BindToRenderStep(AIM_RENDER_NAME, Enum.RenderPriority.Last.Value + 1, onAimRender)
+pcall(function() RunService:UnbindFromRenderStep(MOVE_RENDER_NAME) end)
+RunService:BindToRenderStep(MOVE_RENDER_NAME, Enum.RenderPriority.Last.Value + 2, onTargetMoveRender)
 
 footer.Text = "NETWORKDLC  /  COMBAT MODULES"
 setAuraEnabled(false)
@@ -1400,6 +1481,19 @@ connect(resetTarget.Activated, function()
     aimStatus.Text = "Lock reset; close menu to select nearest visible enemy."
 end)
 
+local targetMoveToggle = make("TextButton", {Name = "TargetMoveToggle", Position = UDim2.fromOffset(204, 235),
+    Size = UDim2.fromOffset(190, 24), Text = "W to target: ON", BackgroundColor3 = C.selected,
+    TextColor3 = C.accent, BorderSizePixel = 0, Font = Enum.Font.GothamMedium, TextSize = 11}, aimCard)
+round(targetMoveToggle, 6)
+connect(targetMoveToggle.Activated, function()
+    AIM_ASSIST.TargetMove = not AIM_ASSIST.TargetMove
+    targetMoveToggle.Text = "W to target: " .. (AIM_ASSIST.TargetMove and "ON" or "OFF")
+    targetMoveToggle.TextColor3 = AIM_ASSIST.TargetMove and C.accent or C.dim
+    releaseTargetMovement()
+    aimLastDirection, aimOutputCharacter = nil, nil
+    refreshStatusHud()
+end)
+
 local function updateEmptyState()
     local query = search.Text:match("^%s*(.-)%s*$"):lower()
     local shown, nextY = 0, 0
@@ -1545,6 +1639,8 @@ dispose = function()
     setBotEnabled(false)
     setAimEnabled(false)
     pcall(function() RunService:UnbindFromRenderStep(AIM_RENDER_NAME) end)
+    pcall(function() RunService:UnbindFromRenderStep(MOVE_RENDER_NAME) end)
+    releaseTargetMovement()
     alive = false
     drag = nil
     for _, connection in ipairs(connections) do connection:Disconnect() end
@@ -1555,4 +1651,4 @@ connect(disposeEvent.Event, dispose)
 connect(gui.Destroying, dispose)
 selectCategory(selected)
 fit(true)
-print("[NetworkDLC Movement Safe v6] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
+print("[NetworkDLC Target Move v7] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
