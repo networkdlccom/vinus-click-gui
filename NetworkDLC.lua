@@ -2,7 +2,8 @@
 -- Прыжок ручной; бонус крита и подтверждение урона определяет код оружия игры.
 -- Aim Assist: удержание выбранного персонажа, ползунки Smooth и FOV.
 -- F6: крит, F7: триггер, F8: аим. Кнопка Bind на карточке меняет клавишу.
--- Reset target сбрасывает цель. Reach: настраиваемый предел расстояния до попадания луча.
+-- Reset target сбрасывает цель. Во время движения камера отдаётся игре, lock сохраняется.
+-- После остановки наведение возобновляется. Reach ограничивает дальность атаки.
 -- TriggerBot и TriggerCrit: один импульс только в падении + 35 мс; на земле не атакуют.
 -- Запуск: клиентский контекст Roblox / LocalScript в StarterPlayerScripts.
 -- RightShift: открыть/скрыть. Escape / крестик / фон: скрыть.
@@ -23,7 +24,7 @@ if not parent then
 end
 
 local CONFIG = {
-    title = "NetworkDLC", subtitle = "Aim Lock v5", width = 900, height = 620,
+    title = "NetworkDLC", subtitle = "Movement Safe v6", width = 900, height = 620,
     toggleKey = Enum.KeyCode.RightShift,
     startOpen = true,
 }
@@ -690,8 +691,8 @@ local botCard, botToggle, botStatus = createModuleCard("TriggerBot",
     "triggerbot trigger bot auto attack aim crit critical jump fall custom weapon hotbar lmb click killstreak")
 
 local aimCard, aimToggle, aimStatus = createModuleCard("Aim Assist",
-    "Locks one visible enemy. Smooth controls tracking; Reset selects a new target.",
-    "FOV 65° default · Target lock · Larger Smooth = slower camera",
+    "Keeps target lock; pauses camera steering while moving so the game controls walking.",
+    "WASD / stick: pause steering · Stop: resume lock · Smooth / FOV below",
     "aimbot aim assist camera fov smooth target")
 
 local TRIGGER = {Range = 8, Interval = 0.5, ScanInterval = 0.02, FriendlyFire = false}
@@ -703,7 +704,7 @@ local AIM_ASSIST = {
     FOV = 65, Range = 300, Smoothness = 40, Part = "UpperTorso",
     LostSightGrace = 0.2,
     MaxTurnSpeed = 360, ManualPause = 0.2, MouseThreshold = 1.5,
-    RequireRMBWhileMoving = false,
+    PauseWhileMoving = true, MovementResumeDelay = 0.15,
     FriendlyFire = false, WallCheck = true,
 }
 local AIM_RENDER_NAME = "NetworkDLCAimAssist"
@@ -716,6 +717,7 @@ local botActiveTool, botHeldClick, botReleaseAt = nil, nil, 0
 local botStrikes, botCritStrikes, botEquippedName = 0, 0, "none"
 local aimLockCharacter, aimLockPlayer, aimBlockedSince
 local aimLastDirection, aimOutputCharacter
+local aimResumeAt = 0
 local aimManualUntil = 0
 local aimMoveKeys = {}
 local aimRmbHeld = false
@@ -906,7 +908,7 @@ end
 -- Aim Assist: плавное наведение камеры на ближайшую цель в конусе FOV.
 local function setAimEnabled(enabled)
     aimEnabled = enabled
-    aimManualUntil = 0
+    aimManualUntil, aimResumeAt = 0, 0
     aimLockCharacter, aimLockPlayer, aimBlockedSince = nil, nil, nil
     aimLastDirection, aimOutputCharacter = nil, nil
     paintToggle(aimToggle, enabled)
@@ -978,6 +980,19 @@ local function findAimTarget(camera, localCharacter)
     aimBlockedSince = nil
     return best
 end
+local function aimMovementActive(humanoid)
+    if next(aimMoveKeys) ~= nil then return true end
+    local moveDirection = humanoid.MoveDirection
+    if moveDirection and moveDirection.Magnitude > 0.05 then return true end
+    -- Poll current keys as well: movement may have started before the menu closed
+    -- or before this script received InputBegan from the game's input handler.
+    for _, code in ipairs({Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D,
+        Enum.KeyCode.Up, Enum.KeyCode.Down, Enum.KeyCode.Left, Enum.KeyCode.Right}) do
+        local ok, held = pcall(function() return UIS:IsKeyDown(code) end)
+        if ok and held then return true end
+    end
+    return false
+end
 local function onAimRender(dt)
     if not aimEnabled then return end
     local status
@@ -991,9 +1006,13 @@ local function onAimRender(dt)
         local camera = workspace.CurrentCamera
         if not humanoid or humanoid.Health <= 0 then
             status = "Waiting for your character..."
-        elseif AIM_ASSIST.RequireRMBWhileMoving and not aimRmbHeld
-            and (next(aimMoveKeys) ~= nil or (humanoid.MoveDirection and humanoid.MoveDirection.Magnitude > 0.05)) then
-            status = "Running: hold RMB to assist; release to keep your movement direction."
+        elseif AIM_ASSIST.PauseWhileMoving and aimMovementActive(humanoid) then
+            aimResumeAt = os.clock() + AIM_ASSIST.MovementResumeDelay
+            aimLastDirection, aimOutputCharacter = nil, nil
+            status = "Movement: camera steering paused; target lock retained."
+        elseif os.clock() < aimResumeAt then
+            aimLastDirection, aimOutputCharacter = nil, nil
+            status = "Movement stopped; smoothly resuming lock..."
         elseif camera then
             local target = findAimTarget(camera, character)
             if target then
@@ -1536,4 +1555,4 @@ connect(disposeEvent.Event, dispose)
 connect(gui.Destroying, dispose)
 selectCategory(selected)
 fit(true)
-print("[NetworkDLC Aim Lock v5] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
+print("[NetworkDLC Movement Safe v6] Интерфейс загружен. RightShift — открыть/скрыть. TriggerCrit, TriggerBot и Aim Assist находятся в Combat.")
